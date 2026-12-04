@@ -46,6 +46,12 @@ impl AutoConnect {
 }
 
 impl Setup {
+    fn prompt(state: Option<State>) -> Option<Self> {
+        [Self::Install, Self::Start]
+            .into_iter()
+            .find(|action| action.available(state))
+    }
+
     fn available(self, state: Option<State>) -> bool {
         matches!(
             (self, state),
@@ -423,28 +429,6 @@ impl Telemetry {
             .filter(|n| !n.trim().is_empty() && !n.starts_with("Fan #"))
             .map_or_else(|| format!("风扇 {}", i + 1), str::to_owned)
     }
-    pub fn status(&self) -> &'static str {
-        match (
-            self.pending,
-            self.active.load(Ordering::Acquire),
-            &self.board,
-        ) {
-            (false, _, _) if self.note.is_empty() => "基础监控",
-            (false, _, _) => "主板未连接",
-            (true, false, _) => "正在停止",
-            (true, true, None) if self.waiting_for_board => "主板监控占用中，等待连接",
-            (true, true, None) => "正在连接主板",
-            (_, _, Some(_))
-                if self.sensors().is_some_and(|s| {
-                    s.cpu_package_c.is_some()
-                        || s.channels.iter().any(|c| c.id.starts_with("/lpc/"))
-                }) =>
-            {
-                "主板监控中"
-            }
-            _ => "部分读数不可用",
-        }
-    }
     fn service_label(&self) -> &'static str {
         if let Some(action) = self.setup_pending {
             return match action {
@@ -460,13 +444,6 @@ impl Telemetry {
             Some(State::Pending) => "服务状态切换中",
             None if self.note.is_empty() => "正在查询服务",
             None => "无法查询服务",
-        }
-    }
-    fn failure_hint(&self) -> &'static str {
-        if !self.note.is_empty() {
-            "主板连接中断"
-        } else {
-            self.status()
         }
     }
     fn connect(&mut self) {
@@ -607,7 +584,7 @@ impl Desktop {
                                 },
                             )),
                     )
-                    .child(self.board_controls(cx, false)),
+                    .child(self.board_controls(cx)),
             );
         if d.setup_pending.is_none() && Setup::Uninstall.available(d.service) {
             panel = panel.child(
@@ -669,30 +646,39 @@ impl Desktop {
         panel.child(heading("硬件与服务")).child(diagnostics)
     }
 
-    pub fn board_controls(&self, cx: &mut Context<Self>, wide: bool) -> Div {
+    pub fn service_setup_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let d = &self.data;
+        if d.setup_pending.is_some() || d.pending {
+            return None;
+        }
+        let action = Setup::prompt(d.service)?;
+        Some(
+            btn(action.label(), cx, move |s| {
+                if s.page != Page::Settings {
+                    s.page = Page::Settings;
+                } else if !s.smoke {
+                    s.data.setup(action);
+                }
+            })
+            .bg(rgb(0xb4142b))
+            .border_color(rgb(RED)),
+        )
+    }
+
+    pub fn board_controls(&self, cx: &mut Context<Self>) -> Div {
         let d = &self.data;
         if d.setup_pending.is_some() {
             return row().child(label("请稍候…", 13., MUTED));
         }
-        if !d.pending && !d.service_running() {
-            let action = match d.service {
-                Some(State::Missing) => Setup::Install,
-                Some(State::Stopped) => Setup::Start,
-                _ => return row().child(link(d.service_label(), cx, |s| s.page = Page::Settings)),
-            };
-            return row().child(
-                btn(action.label(), cx, move |s| {
-                    if s.page != Page::Settings {
-                        s.page = Page::Settings;
-                    } else if !s.smoke {
-                        s.data.setup(action);
-                    }
-                })
-                .bg(rgb(0xb4142b))
-                .border_color(rgb(RED)),
-            );
+        if let Some(button) = self.service_setup_button(cx) {
+            return row().child(button);
         }
-        let busy = d.pending && !d.active.load(Ordering::Acquire);
+        if !d.pending && !d.service_running() {
+            return row().child(link(d.service_label(), cx, |s| s.page = Page::Settings));
+        }
+        if d.pending && !d.active.load(Ordering::Acquire) {
+            return row().child(link("正在停止", cx, |s| s.page = Page::Settings));
+        }
         let action = if d.waiting_for_board {
             "取消等待"
         } else if d.pending {
@@ -702,34 +688,36 @@ impl Desktop {
         } else {
             "重新连接"
         };
-        let mut controls = row().gap(px(14.));
-        if wide || busy {
-            controls = controls.child(link(d.failure_hint(), cx, |s| s.page = Page::Settings));
-        }
-        if !busy {
-            controls = controls.child(
-                btn(action, cx, |s| {
-                    let d = &mut s.data;
-                    if s.smoke || d.setup_pending.is_some() {
-                        return;
-                    }
-                    if d.pending {
-                        d.auto_connect = AutoConnect::Paused;
-                        d.active.store(false, Ordering::Release);
-                    } else {
-                        d.connect();
-                    }
-                })
-                .when(!d.pending, |d| d.bg(rgb(0xb4142b)).border_color(rgb(RED))),
-            );
-        }
-        controls
+        row().child(
+            btn(action, cx, |s| {
+                let d = &mut s.data;
+                if s.smoke || d.setup_pending.is_some() {
+                    return;
+                }
+                if d.pending {
+                    d.auto_connect = AutoConnect::Paused;
+                    d.active.store(false, Ordering::Release);
+                } else {
+                    d.connect();
+                }
+            })
+            .when(!d.pending, |d| d.bg(rgb(0xb4142b)).border_color(rgb(RED))),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_only_prompts_to_install_or_start_the_service() {
+        assert_eq!(Setup::prompt(Some(State::Missing)), Some(Setup::Install));
+        assert_eq!(Setup::prompt(Some(State::Stopped)), Some(Setup::Start));
+        for state in [None, Some(State::Pending), Some(State::Running(10))] {
+            assert_eq!(Setup::prompt(state), None);
+        }
+    }
 
     #[test]
     fn busy_board_retries_until_free_or_cancelled() {

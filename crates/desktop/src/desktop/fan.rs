@@ -565,7 +565,7 @@ impl Desktop {
                 format!("{:.1} s", c.fall as f32 / 10.),
                 cx,
             ))
-            .child(self.board_controls(cx, false));
+            .child(self.board_controls(cx));
         if Fans::available(&self.data, f.selected) {
             params = params.child(
                 btn("应用至当前风扇", cx, |s| s.fan.apply())

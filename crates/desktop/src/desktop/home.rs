@@ -523,7 +523,7 @@ impl Desktop {
             row()
                 .justify_between()
                 .child(page_title("控制面板"))
-                .child(self.board_controls(cx, true)),
+                .children(self.service_setup_button(cx)),
         );
         if stacked {
             page = page
