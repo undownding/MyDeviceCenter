@@ -56,13 +56,13 @@ impl Config {
             Err(_) => Self {
                 auto: false,
                 warning: Some(
-                    "配置文件无法读取，已跳过自动授权。请检查 config.json 的格式和访问权限。"
+                    "配置文件无法读取，已跳过自动连接。请检查 config.json 的格式和访问权限。"
                         .into(),
                 ),
             },
         }
     }
-    pub fn should_prompt(&self, smoke: bool) -> bool {
+    pub fn should_connect(&self, smoke: bool) -> bool {
         self.auto && !smoke
     }
     pub fn toggle(&mut self) {
@@ -82,13 +82,13 @@ mod tests {
     use super::*;
     #[test]
     fn startup_requires_explicit_opt_in() {
-        assert!(!Config::default().should_prompt(false));
+        assert!(!Config::default().should_connect(false));
         let c = Config {
             auto: true,
             warning: None,
         };
-        assert!(c.should_prompt(false));
-        assert!(!c.should_prompt(true));
+        assert!(c.should_connect(false));
+        assert!(!c.should_connect(true));
     }
     #[test]
     fn config_roundtrip_preserves_unrelated_preferences() {

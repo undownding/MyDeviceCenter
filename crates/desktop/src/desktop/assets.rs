@@ -7,7 +7,7 @@ use std::sync::Arc;
 pub struct BoardArt([Arc<gpui::RenderImage>; 3]);
 impl BoardArt {
     pub fn load() -> Option<Self> {
-        let path = crate::worker::resource("design/assets/board.png")?;
+        let path = resource("design/assets/board.png")?;
         let source = image::open(path).ok()?.to_rgba8();
         Some(Self([104, 154, 336].map(|side| {
             let mut buf =
@@ -135,4 +135,18 @@ impl AssetSource for Icons {
             .filter_map(|(id, _)| id.starts_with(prefix).then_some((*id).into()))
             .collect())
     }
+}
+
+fn resource(relative: &str) -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let parent = exe.parent()?;
+    // Installed layout first, followed by the Cargo target/{debug,release} layout.
+    std::iter::once(parent.join(relative))
+        .chain(
+            parent
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.join(relative)),
+        )
+        .find(|path| path.is_file())
 }

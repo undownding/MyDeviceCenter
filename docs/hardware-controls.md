@@ -1,8 +1,17 @@
 # 主板监控与设备调节
 
-## 本次连接和启动偏好
+## 安装服务与连接主板
 
-从控制面板点 **启用主板监控** 只影响当前会话。点右上角的监控状态或左下角 **监控与权限** 可查看诊断信息。在此页面启用 **启动时自动请求管理员权限** 后，下次启动会自动尝试连接。关闭开关不会中断当前采集，点 **停止监控** 可立即发起断开。
+桌面端始终以普通用户身份启动。完整解压便携包，或从源码运行 `.\scripts\fetch-lhm.ps1` 和 `.\scripts\build-desktop.ps1 -Release`。在 **监控与服务** 点击 **安装服务** 并确认管理员提示。安装程序将服务和已有的硬件组件复制到 `%ProgramFiles%\MyDeviceCenter Service`，将 `MyDeviceCenter` 注册为随系统自动启动的 LocalSystem 服务。取消安装仍可查看基础读数。已安装但停止时，可点击 **启动服务**。
+
+需要主板读数时点 **启用主板监控**。同一时间只接受一个主板监控会话。点 **停止监控** 或退出桌面后，服务结束本次采集，灯光可继续独立运行。开启 **启动时自动连接主板监控** 后，桌面启动时会尝试连接已运行的服务。关闭开关不会中断当前采集。
+
+升级服务或补装组件时，关闭桌面，在管理员 PowerShell 中从新版便携包目录运行以下命令。只卸载时仅执行第一条。卸载会停止正在运行的灯效并移除服务文件，保留用户偏好。
+
+```powershell
+.\mdc-service.exe --uninstall
+.\mdc-service.exe --install
+```
 
 桌面程序读取当前 Windows 用户的 `%LOCALAPPDATA%\MyDeviceCenter\config.json`。开关修改后立即保存。手动编辑时，请使用 UTF-8 和 JSON 布尔值，保留文件中的其他设置。
 
@@ -12,10 +21,9 @@
 }
 ```
 
-- 文件或字段缺失时默认关闭。文件无法解析或字段类型不正确时跳过自动请求，设置页会显示警告。修复文件后再保存。
-- 组件齐全时，主窗口通过 Windows 的 `runas` 请求启动主板采集进程。用户取消后继续使用基础监控，本次不会自动重试。下次正常启动仍按配置执行。
-- 解压便携包时保留 EXE 旁的 `target/LibreHardwareMonitor-0.9.6.zip`。源码构建可用 `.\scripts\fetch-lhm.ps1` 准备此文件。缺少文件时直接提示，不弹 UAC。采集端会在加载前校验 SHA-256。
-- 主板会话负责主板采集、风扇控制和可选的内存调色。应用不会保存管理员凭据、创建开机任务或随启动重放风扇和灯光设置。PawnIO 的安装与驱动状态需单独检查。
+- 文件或字段缺失时默认关闭。文件无法解析或字段类型不正确时跳过自动连接，设置页会显示警告。修复文件后再保存。
+- 解压便携包时保留 EXE 旁的 `target/LibreHardwareMonitor-0.9.6.zip`。源码构建可用 `.\scripts\fetch-lhm.ps1` 准备此文件。缺少文件时主板监控不可用，HID 灯光仍可独立使用。采集端会在加载前校验 SHA-256。
+- 服务启动后等待桌面连接，空闲时不启动主板采集。应用不会保存管理员凭据、创建开机任务或随启动重放风扇和灯光设置。PawnIO 的安装与驱动状态需单独检查。
 
 ## 风扇调节
 
@@ -25,11 +33,11 @@
 
 当前写入范围限于 TX GAMING B860M WIFI 上的 Nuvoton NCT6701D，控制索引为 0 至 6。通道编号对应传感器索引，不能据此推断具体物理插座。控制请求下限为 40%，并尊重接口的最低值。CPU 包温达到 75 °C 时下限升至 75%，达到 85 °C 时请求全速。这些是本程序的保护阈值。
 
-主板进程每次采样后接收固定六字节。前两字节表示恢复自动控制或指定通道及占空比，后四字节仅允许空请求或一次内存颜色请求。采集脚本再次核对温度和转速。切换通道、反馈失效、控制会话断开或等待指令超过 6 秒时，脚本尝试调用 LibreHardwareMonitor 的 [IControl.SetDefault](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/IControl.cs)。进程被强制终止时无法保证清理代码执行。首次使用应在现场观察温度与转速，确认恢复自动控制有效。
+服务每次采样后等待桌面返回自动控制或指定通道和占空比。断线、请求无效或 3 秒内没有回复时，服务关闭采集输入。采集脚本再次核对温度和转速。切换通道、反馈失效、控制会话断开或等待指令超过 6 秒时，脚本尝试调用 LibreHardwareMonitor 的 [IControl.SetDefault](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/IControl.cs)。进程被强制终止时无法保证清理代码执行。首次使用应在现场观察温度与转速，确认恢复自动控制有效。
 
 ## 原生灯光与实测范围
 
-在 **灯效同步 → 同步设备** 选择目标，切到 **同步灯效** 编辑颜色和亮度，再点 **应用到设备**。CHERRY 页面也能单独应用整盘灯效。主板和键盘由 Rust 的 `hidapi` 直接控制，内存由已授权的主板进程经 PawnIO 访问。运行时无需 Aura SDK 或 OpenRGB。温度和转速传感器只提供读数。
+在 **灯效同步 → 同步设备** 选择目标，切到 **同步灯效** 编辑颜色和亮度，再点 **应用到设备**。CHERRY 页面也能单独应用整盘灯效。主板和键盘由 Rust 的 `hidapi` 直接控制，内存由服务经 PawnIO 访问。运行时无需 Aura SDK 或 OpenRGB。温度和转速传感器只提供读数。
 
 | 设备 | 本机验证 | 输出边界 |
 | --- | --- | --- |
@@ -39,7 +47,7 @@
 
 ### 内存调色
 
-勾选 **内存 RGB** 后选择恒亮和颜色，点击 **应用到设备**。主板监控未连接时会先请求 Windows 授权。已连接时复用现有进程。应用只在本次操作发送内存颜色，读回模式和颜色后在右侧显示结果。动画模式会跳过内存。若显示回读失败，部分灯珠可能已发生变化。
+勾选 **内存 RGB** 后选择恒亮和颜色，点击 **应用到设备**。此操作不需要连接主板监控。应用只在本次操作发送内存颜色，读回模式和颜色后在右侧显示结果。动画模式会跳过内存。若显示回读失败，部分灯珠可能已发生变化。
 
 - 目标配置为两条 `AX5U6400C3232G-DBROG`。需安装已匹配的 x64 PawnIO 2.2.0，库路径为 `C:\Program Files\PawnIO\PawnIOLib.dll`。库或模块的 SHA-256 不匹配时拒绝加载。
 - `scripts/fetch-lhm.ps1` 下载后自动提取 `target/SmbusI801.bin`。已有 LibreHardwareMonitor 0.9.6 ZIP 时可以单独运行 `scripts/prepare-smbus.ps1`。便携包包含该模块和原始 ZIP，不会安装驱动。
@@ -50,7 +58,7 @@
 
 当 LightingService 正在运行时，应用跳过主板与内存输出并报告原因，仍可单独向 CHERRY 发送灯效。可在 Windows 服务管理器临时停止 LightingService，结束直连后按原状态恢复。若未安装该服务则无需此步骤。应用只查询服务状态，主板写入还需取得 `Global\asusaurausb` 互斥锁。避免与其他灯光控制工具同时操作同一设备。
 
-主板采用运行时直接模式，不发送保存配置或关机灯效命令。动画按帧刷新，**停止发送** 结束动画并释放句柄，设备可能保留最后一帧。CHERRY 只在点击应用时发送一次模式设置，键盘可能保留该设置。设备间速度和色相由各自控制器决定，不保证逐帧一致。
+主板采用运行时直接模式，不发送保存配置或关机灯效命令。服务按帧刷新动画，关闭窗口后继续运行。重新打开桌面可查看播放状态。**停止发送** 结束动画并释放句柄，设备可能保留最后一帧。CHERRY 只在点击应用时发送一次模式设置，键盘可能保留该设置。设备间速度和色相由各自控制器决定，不保证逐帧一致。
 
 ### 协议与复测
 
@@ -67,12 +75,12 @@ cargo run --locked -p mdc-core --example rgb_test -- --board-then-strips
 
 ```powershell
 cargo test --locked -p mdc-desktop startup_requires_explicit_opt_in
-cargo test --locked -p mdc-desktop two_board_frames_traverse_the_windows_pipe
+cargo test --locked -p mdc-service
 ```
 
 管道测试默认使用内置报告。可将环境变量 `MDC_TEST_REPORT` 指向本地保存的单份 `mdc-cli board 0` JSON 报告，回放真实字段。回放不触发 UAC，也不写硬件。
 
-要在本机验证真实 UAC、管道和连续两次采样，先准备主板依赖，再运行以下只读检查。Windows 会请求授权。退出码为零表示收到两份已提权的传感器报告，具体可用通道仍取决于硬件。
+安装并启动服务后，先断开其他主板监控会话，再用普通 PowerShell 运行以下只读检查。此命令不会请求 UAC。退出码为零表示收到两份已提权的传感器报告，具体可用通道仍取决于硬件。
 
 ```powershell
 $p = Start-Process -FilePath .\target\release\mdc-desktop.exe -ArgumentList '--check-board' -Wait -PassThru

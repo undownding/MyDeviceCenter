@@ -1,5 +1,12 @@
 use super::*;
-use picker::hsv;
+use mdc_service::lighting::{Effect, Targets, scale};
+fn preview(effect: Effect, pos: f32, time: f32) -> u32 {
+    if effect.mode == 5 {
+        LINE
+    } else {
+        effect.hardware_color(pos, time)
+    }
+}
 const EFFECTS: [(&str, &str); 6] = [
     ("恒亮", "solid"),
     ("呼吸", "pulse"),
@@ -13,68 +20,6 @@ pub const SWATCH: [u32; 8] = [
 ];
 const DEVICES: [&str; 3] = ["主板 ARGB", "CHERRY 键盘", "内存 RGB"];
 
-#[derive(Clone, Copy)]
-pub struct Effect {
-    mode: usize,
-    pub color: u32,
-    pub brightness: u8,
-    pub speed: u8,
-}
-impl Default for Effect {
-    fn default() -> Self {
-        Self {
-            mode: 0,
-            color: 0xff4400,
-            brightness: 100,
-            speed: 50,
-        }
-    }
-}
-impl Effect {
-    pub(super) fn keyboard_mode(self) -> Option<mdc_core::rgb::KeyboardMode> {
-        use mdc_core::rgb::KeyboardMode::*;
-        match self.mode {
-            0 => Some(Static),
-            1 => Some(Breathing),
-            3 => Some(Spectrum),
-            4 => Some(Wave),
-            5 => Some(Off),
-            _ => None,
-        }
-    }
-    pub(super) fn animated(self) -> bool {
-        (1..5).contains(&self.mode)
-    }
-
-    pub(super) fn hardware_color(self, pos: f32, secs: f32) -> u32 {
-        if self.mode == 5 {
-            0
-        } else {
-            self.lit(pos, secs)
-        }
-    }
-    fn lit(self, pos: f32, secs: f32) -> u32 {
-        let phase = (secs / (5. - self.speed as f32 * 0.046)).fract();
-        let color = match self.mode {
-            3 => hsv(phase * 360., 0.94, 1.),
-            4 => hsv((phase + pos) * 360., 0.9, 1.),
-            5 => return LINE,
-            _ => self.color,
-        };
-        let intensity = match self.mode {
-            1 => 0.57 + 0.43 * (phase * std::f32::consts::TAU).sin(),
-            2 if phase > 0.5 => 0.04,
-            _ => 1.,
-        };
-        scale(color, intensity * self.brightness as f32 / 100.)
-    }
-}
-fn scale(color: u32, p: f32) -> u32 {
-    [16, 8, 0]
-        .into_iter()
-        .map(|shift| ((((color >> shift) & 255u32) as f32 * p) as u32) << shift)
-        .sum()
-}
 type Paint = [Option<u32>; 87];
 pub struct Lights {
     pub sync: [bool; 3],
@@ -136,7 +81,7 @@ impl Lights {
         if self.per_key {
             self.paint[i].map_or(0x484950, |c| scale(c, self.local.brightness as f32 / 100.))
         } else {
-            self.keyboard().lit(pos, t)
+            preview(self.keyboard(), pos, t)
         }
     }
 }
@@ -251,12 +196,11 @@ impl Desktop {
     fn led(&self, t: f32) -> Div {
         let mut strip = row().w_full().h(px(3.));
         for i in 0..30 {
-            strip = strip.child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .bg(rgb(self.lights.shared.lit(i as f32 / 30., t))),
-            )
+            strip = strip.child(div().flex_1().h_full().bg(rgb(preview(
+                self.lights.shared,
+                i as f32 / 30.,
+                t,
+            ))))
         }
         strip
     }
@@ -279,7 +223,7 @@ impl Desktop {
             if self.data.lighting_busy() {
                 "服务占用"
             } else {
-                "实验性 · 需授权"
+                "实验性 · 需服务"
             },
         ];
         for i in 0..DEVICES.len() {
@@ -359,7 +303,7 @@ impl Desktop {
                     .gap(px(14.))
                     .child(icon("ram", 26., MUTED))
                     .child(label("内存 RGB", 15., TEXT))
-                    .child(label("仅恒亮和关闭。应用时通过主板进程请求权限，成功后核对两条内存的颜色。", 13., MUTED)),
+                    .child(label("仅恒亮和关闭。服务通过 PawnIO 调色，并核对两条内存的颜色。", 13., MUTED)),
             )
             .child(
                 row()
@@ -479,9 +423,9 @@ impl Desktop {
                 cx,
             ));
         }
-        let running = self.data.lighting_session.is_some();
+        let running = self.data.lighting_running;
         if self.page != Page::Keyboard {
-            let targets = output::Targets {
+            let targets = Targets {
                 keyboard: self.lights.sync[1],
                 memory: self.lights.sync[2],
                 strips: self.lights.sync[0],
@@ -510,12 +454,10 @@ impl Desktop {
                     ));
             }
             if targets.memory {
-                let hint = if !self.data.dram_note.is_empty() {
-                    self.data.dram_note.as_str()
-                } else if e.animated() {
+                let hint = if e.animated() {
                     "内存仅支持恒亮与关闭，本次将跳过"
                 } else {
-                    "内存调色需要主板权限，首次应用时可能请求 UAC"
+                    "内存调色需要服务和 PawnIO，无需开启主板监控"
                 };
                 panel = panel.child(
                     div()
@@ -526,14 +468,18 @@ impl Desktop {
             }
             panel = panel
                 .child(btn(
-                    if running {
+                    if !self.data.service_running() {
+                        "前往服务设置"
+                    } else if running {
                         "停止发送"
                     } else {
                         "应用到设备"
                     },
                     cx,
                     move |s| {
-                        if !s.smoke {
+                        if !s.data.service_running() {
+                            s.page = Page::Settings;
+                        } else if !s.smoke {
                             s.data.apply_lighting(targets, e)
                         }
                     },
@@ -545,7 +491,7 @@ impl Desktop {
                         } else if targets.keyboard && e.keyboard_mode().is_none() {
                             "CHERRY 不支持闪烁，应用时将跳过键盘。".to_owned()
                         } else {
-                            "应用后设备可能保留最后一次设置。".to_owned()
+                            "退出桌面后服务会继续播放动画。".to_owned()
                         }
                     } else {
                         self.data.lighting_note.clone()
@@ -696,21 +642,25 @@ impl Desktop {
                         .child(btn("清空", cx, |s| s.lights.paint(&[]))),
                 );
         } else {
-            let running = self.data.lighting_session.is_some();
+            let running = self.data.lighting_running;
             let mut actions = row().justify_between().child(heading("基本灯效"));
             if running || e.keyboard_mode().is_some() {
                 actions = actions.child(
                     btn(
-                        if running {
+                        if !self.data.service_running() {
+                            "前往服务设置"
+                        } else if running {
                             "停止发送"
                         } else {
                             "应用到键盘"
                         },
                         cx,
                         move |s| {
-                            if !s.smoke {
+                            if !s.data.service_running() {
+                                s.page = Page::Settings;
+                            } else if !s.smoke {
                                 s.data.apply_lighting(
-                                    output::Targets {
+                                    Targets {
                                         keyboard: true,
                                         memory: false,
                                         strips: false,

@@ -8,8 +8,6 @@ use wmi::WMIConnection;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Report {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dram_result: Option<Result<(), String>>,
     pub fan_type: u8,
     pub fan_policy: Result<FanPolicy, String>,
     pub sensors: Result<Sensors, String>,
@@ -17,7 +15,7 @@ pub struct Report {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct FanPolicy {
-    // WMI uses PascalCase. The worker and CLI serialize snake_case JSON.
+    // WMI uses PascalCase. The service and CLI serialize snake_case JSON.
     #[serde(alias = "ErrorCode")]
     pub error_code: u32,
     #[serde(alias = "LowLimit")]
@@ -55,7 +53,6 @@ pub struct Channel {
 
 pub fn read(fan_type: u8) -> Report {
     Report {
-        dram_result: None,
         fan_type,
         fan_policy: fan_policy(fan_type).map_err(|e| e.to_string()),
         sensors: sensors(),
@@ -154,7 +151,6 @@ pub fn watch(
     mut publish: impl FnMut(&mut Report) -> Option<FanCommand>,
 ) -> io::Result<()> {
     let mut report = Report {
-        dram_result: None,
         fan_type: 0,
         fan_policy: fan_policy(0).map_err(|e| e.to_string()),
         sensors: Err("Waiting for sensors".into()),
@@ -168,6 +164,7 @@ pub fn watch(
         .spawn()?;
     let mut input = child.stdin.take().unwrap();
     let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next_sample = std::time::Instant::now();
     let mut last_policy = std::time::Instant::now();
     for line in lines {
         report.sensors = serde_json::from_str(&line?).map_err(|e| e.to_string());
@@ -175,11 +172,13 @@ pub fn watch(
             report.fan_policy = fan_policy(0).map_err(|e| e.to_string());
             last_policy = std::time::Instant::now();
         }
+        // Request fresh feedback immediately before writing to the collector.
+        std::thread::sleep(next_sample.saturating_duration_since(std::time::Instant::now()));
+        next_sample = std::time::Instant::now() + std::time::Duration::from_secs(1);
         let Some(request) = publish(&mut report) else {
             break;
         };
         let [i, p] = FanCommand::decode(request.encode())?.encode();
-        std::thread::sleep(std::time::Duration::from_secs(1));
         writeln!(input, "{i},{p}")?;
     }
     drop(input);
@@ -210,9 +209,8 @@ mod tests {
     }
 
     #[test]
-    fn worker_report_preserves_wmi_fields_across_the_pipe() {
+    fn service_report_preserves_wmi_fields_across_the_pipe() {
         let report = Report {
-            dram_result: None,
             fan_type: 0,
             fan_policy: serde_json::from_str::<FanPolicy>(
                 r#"{"ErrorCode":0,"LowLimit":200,"Mode":"PWM","Profile":"STANDARD","Source":"CPU"}"#,

@@ -22,13 +22,15 @@ GPUI 的 Release 着色器编译需要 Windows SDK 的 `fxc.exe`。自动查找�
 | 控制面板 | 每秒采集 CPU、内存、磁盘和 NVIDIA 显卡数据。不可用的读数显示为 `—` |
 | 风扇调节 | 七个通道、四种预设、八点曲线和固定占空比。满足条件后可应用至单个风扇 |
 | 灯效与 CHERRY | USB HID 直连主板 ARGB 与 CHERRY MX 1.1 TKL。内存恒亮调色为实验功能。逐键配色仅预览 |
-| 监控与权限 | 单独控制本次主板监控和下次启动授权，查看 NVML、PawnIO、HID 与诊断信息 |
+| 监控与服务 | 安装服务，控制本次主板监控和下次启动连接，查看 NVML、PawnIO、HID 与诊断信息 |
 
-### 启动时自动请求 UAC
+### 安装 MyDeviceCenter 服务
 
-基础监控无需管理员权限。从源码构建时，先运行 `.\scripts\fetch-lhm.ps1` 下载并校验 LibreHardwareMonitor。使用含有该依赖的便携包时，完整解压后即可启动。程序不会自动安装 PawnIO。
+基础监控无需安装服务。主板监控、风扇调节和灯效输出需要服务。从源码构建时，安装前运行 `.\scripts\fetch-lhm.ps1` 准备主板组件。使用便携包时请完整解压，保留两个 EXE 和 `target` 子目录。
 
-在左下角 **监控与权限** 打开 **启动时自动请求管理员权限**。此选项默认关闭，保存在 `%LOCALAPPDATA%\MyDeviceCenter\config.json`。也可以参考 [config.example.json](config.example.json) 手动设置。
+打开 **监控与服务 → 安装服务**，确认 Windows 管理员提示。服务随系统启动，日常连接和灯效操作无需 UAC。安装不会自动安装 PawnIO。点击 **启用主板监控** 可连接本次会话。停止监控或退出桌面后，服务停止采集并释放风扇控制。已应用的 ARGB 动画继续播放，重新打开桌面后可点 **停止发送**。
+
+如需自动连接，打开 **启动时自动连接主板监控**。此选项默认关闭，保存在 `%LOCALAPPDATA%\MyDeviceCenter\config.json`。也可以参考 [config.example.json](config.example.json) 手动设置。
 
 ```json
 {
@@ -36,7 +38,7 @@ GPUI 的 Release 着色器编译需要 Windows SDK 的 `fxc.exe`。自动查找�
 }
 ```
 
-下次启动时，应用为主板采集进程请求一次 UAC。取消后基础监控继续运行，可在首页点 **重新连接**。如果只需本次连接，直接点 **启用主板监控**。自动连接不会应用风扇或灯效设置。详见[权限、硬件调节与验证](docs/hardware-controls.md)。
+自动连接只尝试使用正在运行的服务，不会自动安装服务或恢复设备设置。详见[服务管理、硬件调节与验证](docs/hardware-controls.md)。
 
 ### 灯效同步
 
@@ -44,7 +46,7 @@ GPUI 的 Release 着色器编译需要 Windows SDK 的 `fxc.exe`。自动查找�
 
 TX GAMING B860M WIFI 的实测固件提供三个 ARGB 接针，没有单独的板载固定灯区。每路默认发送 20 颗灯珠，可按实际长度调整。默认预览为恒亮橙色 `#FF4400`，启动时不会自动改写设备。
 
-**内存 RGB 为实验功能**，默认不勾选。选中后可应用恒亮或关闭，复用主板进程的 UAC 授权。仅针对两条 XPG `AX5U6400C3232G-DBROG` 和支持的 ENE 控制器。最近一次实机设置返回失败，仍需确认具体控制器。已有主板 ZIP 的开发环境执行 `.\scripts\prepare-smbus.ps1` 可提取签名模块。详见[原生灯光与实测范围](docs/hardware-controls.md#原生灯光与实测范围)。
+**内存 RGB 为实验功能**，默认不勾选。选中后可应用恒亮或关闭，由服务经 PawnIO 执行。仅针对两条 XPG `AX5U6400C3232G-DBROG` 和支持的 ENE 控制器。最近一次实机设置返回失败，仍需确认具体控制器。已有主板 ZIP 的开发环境执行 `.\scripts\prepare-smbus.ps1` 可提取签名模块。详见[原生灯光与实测范围](docs/hardware-controls.md#原生灯光与实测范围)。
 
 ### 命令行诊断
 
@@ -62,7 +64,8 @@ cargo run -p mdc-cli -- board 0
 | --- | --- |
 | [crates/core](crates/core) | 采样、硬件检测、主板数据接口 |
 | [crates/cli](crates/cli) | 输出 JSON 诊断结果的 `mdc` 命令 |
-| [crates/desktop](crates/desktop) | Windows 原生界面、交互状态和授权进程 |
+| [crates/desktop](crates/desktop) | Windows 原生界面、基础监控和服务安装引导 |
+| [crates/service](crates/service) | Windows 服务、命名管道、按需主板采集、风扇控制和灯效播放 |
 | [design](design) | 早期静态设计稿，桌面程序不加载其中的脚本 |
 | [scripts](scripts) | 构建、可选监控依赖和本机图片准备 |
 

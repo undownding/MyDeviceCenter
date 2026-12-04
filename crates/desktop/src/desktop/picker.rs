@@ -1,4 +1,5 @@
 use super::*;
+use mdc_service::lighting::hsv;
 use std::path::PathBuf;
 
 type Palette = [Option<u32>; 8];
@@ -13,21 +14,6 @@ pub fn load() -> Palette {
         .unwrap_or_default()
 }
 
-pub fn hsv(h: f32, s: f32, v: f32) -> u32 {
-    let h = h.rem_euclid(360.) / 60.;
-    let c = v * s;
-    let x = c * (1. - (h % 2. - 1.).abs());
-    let (r, g, b) = match h as u8 {
-        0 => (c, x, 0.),
-        1 => (x, c, 0.),
-        2 => (0., c, x),
-        3 => (0., x, c),
-        4 => (x, 0., c),
-        _ => (c, 0., x),
-    };
-    let channel = |a: f32| ((a + v - c) * 255.).round().clamp(0., 255.) as u32;
-    channel(r) << 16 | channel(g) << 8 | channel(b)
-}
 #[derive(Clone)]
 pub struct Picker {
     h: f32,

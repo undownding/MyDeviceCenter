@@ -1,5 +1,11 @@
 use super::*;
 use async_channel::Sender;
+use mdc_service::{
+    State,
+    lighting::{Command, Effect, Status, Targets},
+};
+use std::sync::mpsc;
+
 use mdc_core::{Monitor, Snapshot, board, probe};
 use std::{
     sync::{
@@ -10,17 +16,20 @@ use std::{
     time::Duration,
 };
 
+enum Action {
+    Setup(bool),
+    Lights(Command),
+}
+
 enum Event {
     Sample(Box<Snapshot>),
     Probe(Box<probe::Report>),
     Error(String),
-    Board(
-        Box<board::Report>,
-        std::sync::mpsc::SyncSender<worker::Request>,
-    ),
+    Board(Box<board::Report>, mpsc::SyncSender<board::FanCommand>),
     Stopped(String),
-    LightingLive(String),
-    LightingStopped(String),
+    Service(std::io::Result<State>),
+    Setup(std::io::Result<()>),
+    Lights(std::io::Result<Status>),
     Timeout,
 }
 
@@ -32,10 +41,10 @@ pub struct Telemetry {
     pub time: String,
     pub note: String,
     pub lighting_note: String,
-    pub dram_note: String,
-    dram_pending: bool,
-    dram_color: Option<mdc_core::dram::Color>,
-    pub lighting_session: Option<Arc<AtomicBool>>,
+    pub lighting_running: bool,
+    service: Option<State>,
+    setup_pending: bool,
+    actions: mpsc::SyncSender<Action>,
     active: Arc<AtomicBool>,
     pending: bool,
     tx: Sender<Event>,
@@ -43,10 +52,48 @@ pub struct Telemetry {
 
 impl Drop for Telemetry {
     fn drop(&mut self) {
-        if let Some(a) = &self.lighting_session {
-            a.store(false, Ordering::Release)
-        }
         self.active.store(false, Ordering::Release)
+    }
+}
+
+// Serialize actions and polling so an old status cannot overtake an apply/stop reply.
+fn service_loop(requests: mpsc::Receiver<Action>, events: Sender<Event>) {
+    let mut next = Duration::ZERO;
+    loop {
+        let command = match requests.recv_timeout(next) {
+            Ok(Action::Setup(install)) => {
+                let result = crate::service::setup(install);
+                if events
+                    .send_blocking(Event::Service(mdc_service::state()))
+                    .is_err()
+                    || events.send_blocking(Event::Setup(result)).is_err()
+                {
+                    break;
+                }
+                next = Duration::ZERO;
+                continue;
+            }
+            Ok(Action::Lights(command)) => command,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => Command::Status,
+        };
+        next = Duration::from_secs(2);
+        let state = mdc_service::state();
+        let running = matches!(state, Ok(State::Running(_)));
+        if events.send_blocking(Event::Service(state)).is_err() {
+            break;
+        }
+        if running {
+            if !matches!(command, Command::Status) {
+                next = Duration::from_millis(350);
+            }
+            if events
+                .send_blocking(Event::Lights(mdc_service::lights(command)))
+                .is_err()
+            {
+                break;
+            }
+        }
     }
 }
 
@@ -60,6 +107,12 @@ fn clock() -> String {
 impl Telemetry {
     pub fn start(cx: &mut Context<Desktop>, smoke: bool) -> Self {
         let (tx, rx) = async_channel::bounded(16);
+        let service = mdc_service::state().ok();
+        let (actions, requests) = mpsc::sync_channel(1);
+        if !smoke {
+            let events = tx.clone();
+            thread::spawn(move || service_loop(requests, events));
+        }
         let probes = tx.clone();
         thread::spawn(move || {
             while probes
@@ -112,18 +165,8 @@ impl Telemetry {
                             Event::Error(err) => d.error = Some(err),
                             Event::Board(b, reply) => {
                                 if d.active.load(Ordering::Acquire) {
-                                    if let Some(result) = &b.dram_result {
-                                        d.dram_pending = false;
-                                        d.dram_note = match result {
-                                            Ok(()) => "两条内存颜色回读一致".into(),
-                                            Err(e) => format!("内存未确认。{e}"),
-                                        };
-                                    }
                                     d.board = Some(b);
-                                    let _ = reply.send(worker::Request {
-                                        fan: ui.fan.request(d),
-                                        color: d.dram_color.take(),
-                                    });
+                                    let _ = reply.send(ui.fan.request(d));
                                 }
                             }
                             Event::Stopped(note) => {
@@ -142,18 +185,36 @@ impl Telemetry {
                                         .cloned()
                                         .unwrap_or_else(|| "主板采集进程已退出".into())
                                 };
-                                if d.dram_pending {
-                                    d.dram_color = None;
-                                    d.dram_pending = false;
-                                    d.dram_note = format!("内存调色未确认。{}", d.note);
-                                }
                                 d.board = None;
                             }
-                            Event::LightingLive(note) => d.lighting_note = note,
-                            Event::LightingStopped(note) => {
-                                d.lighting_session = None;
-                                d.lighting_note = note;
+                            Event::Service(state) => {
+                                match state {
+                                    Ok(state) => d.service = Some(state),
+                                    Err(e) => {
+                                        d.service = None;
+                                        d.note = format!("无法查询服务。{e}");
+                                    }
+                                }
+                                if !d.service_running() {
+                                    d.lighting_running = false;
+                                    d.lighting_note.clear();
+                                }
                             }
+                            Event::Setup(result) => {
+                                d.setup_pending = false;
+                                match result {
+                                    Ok(()) if d.service_running() => d.note.clear(),
+                                    Ok(()) => d.note = "正在等待服务启动".into(),
+                                    Err(e) => d.note = format!("服务未就绪。{e}"),
+                                }
+                            }
+                            Event::Lights(result) => match result {
+                                Ok(status) => {
+                                    d.lighting_running = status.running;
+                                    d.lighting_note = status.note;
+                                }
+                                Err(e) => d.lighting_note = format!("灯光服务通信失败。{e}"),
+                            },
                             Event::Timeout => {
                                 eprintln!("Desktop smoke test timed out");
                                 std::process::exit(1)
@@ -181,60 +242,41 @@ impl Telemetry {
             time: "--:--:--".into(),
             note: String::new(),
             lighting_note: String::new(),
-            dram_note: String::new(),
-            dram_pending: false,
-            dram_color: None,
-            lighting_session: None,
+            lighting_running: false,
+            service,
+            setup_pending: false,
+            actions,
             active: Default::default(),
             pending: false,
             tx,
         }
     }
-    pub fn apply_lighting(&mut self, targets: output::Targets, effect: lighting::Effect) {
-        if let Some(active) = &self.lighting_session {
-            active.store(false, Ordering::Release);
-            self.lighting_note = "正在停止灯效输出".into();
+    pub fn service_running(&self) -> bool {
+        matches!(self.service, Some(State::Running(_)))
+    }
+
+    fn setup(&mut self) {
+        if !self.setup_pending && matches!(self.service, Some(State::Missing | State::Stopped)) {
+            self.setup_pending = self
+                .actions
+                .try_send(Action::Setup(self.service == Some(State::Missing)))
+                .is_ok();
+            self.note.clear();
+        }
+    }
+
+    pub fn apply_lighting(&mut self, targets: Targets, effect: Effect) {
+        let command = if self.lighting_running {
+            Command::Stop
+        } else if targets.memory || targets.strips || targets.keyboard {
+            Command::Apply(targets, effect)
+        } else {
+            self.lighting_note = "请先选择同步设备".into();
             return;
+        };
+        if self.actions.try_send(Action::Lights(command)).is_ok() {
+            self.lighting_note = "正在等待服务确认".into();
         }
-        if targets.memory && !self.dram_pending {
-            self.dram_note = if effect.animated() {
-                "内存仅支持恒亮和关闭，本次已跳过".into()
-            } else if mdc_core::rgb::lighting_service_active().unwrap_or(true) {
-                "请确认 LightingService 已停止后再调节内存".into()
-            } else if worker::resource("target/SmbusI801.bin").is_none() {
-                "缺少内存控制组件，请运行 scripts/prepare-smbus.ps1".into()
-            } else {
-                if !self.pending {
-                    self.toggle();
-                }
-                if self.pending && self.active.load(Ordering::Acquire) {
-                    let [_, r, g, b] = effect.hardware_color(0., 0.).to_be_bytes();
-                    self.dram_color = Some(mdc_core::dram::Color([r, g, b]));
-                    self.dram_pending = true;
-                    "正在等待主板进程确认内存颜色".into()
-                } else {
-                    format!("内存调色未启动。{}", self.note)
-                }
-            }
-        }
-        if !targets.strips && !targets.keyboard {
-            self.lighting_note = if targets.memory {
-                String::new()
-            } else {
-                "请先选择同步设备".into()
-            };
-            return;
-        }
-        let active = Arc::new(AtomicBool::new(true));
-        self.lighting_session = Some(active.clone());
-        self.lighting_note = "正在连接灯控 HID".into();
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let note = output::run(targets, effect, &active, |s| {
-                let _ = tx.send_blocking(Event::LightingLive(s));
-            });
-            let _ = tx.send_blocking(Event::LightingStopped(note));
-        });
     }
 
     pub fn lighting_busy(&self) -> bool {
@@ -302,12 +344,20 @@ impl Telemetry {
             _ => "部分读数不可用",
         }
     }
+    fn service_label(&self) -> &'static str {
+        if self.setup_pending {
+            return "正在配置服务";
+        }
+        match self.service {
+            Some(State::Missing) => "服务未安装",
+            Some(State::Stopped) => "服务已停止",
+            Some(State::Running(_)) => "服务运行中",
+            Some(State::Pending) => "服务状态切换中",
+            None => "无法查询服务",
+        }
+    }
     fn failure_hint(&self) -> &'static str {
-        if self.note.contains("管理员权限") {
-            "未授权，基础监控正常"
-        } else if self.note.contains("依赖") {
-            "缺少主板监控组件"
-        } else if !self.note.is_empty() {
+        if !self.note.is_empty() {
             "主板连接中断"
         } else {
             self.status()
@@ -315,13 +365,10 @@ impl Telemetry {
     }
     pub fn toggle(&mut self) {
         if self.pending {
-            if self.board.is_some() {
-                self.active.store(false, Ordering::Release);
-            }
+            self.active.store(false, Ordering::Release);
             return;
         }
-        if worker::resource("target/LibreHardwareMonitor-0.9.6.zip").is_none() {
-            self.note = "缺少传感器依赖，请先运行 scripts/fetch-lhm.ps1。".into();
+        if !self.service_running() {
             return;
         }
         self.note.clear();
@@ -330,8 +377,8 @@ impl Telemetry {
         let tx = self.tx.clone();
         let active = self.active.clone();
         thread::spawn(move || {
-            let result = worker::connect(&active, |r| {
-                let (reply, rx) = std::sync::mpsc::sync_channel(1);
+            let result = mdc_service::monitor(&active, |r| {
+                let (reply, rx) = mpsc::sync_channel(1);
                 tx.send_blocking(Event::Board(Box::new(r), reply)).ok()?;
                 rx.recv_timeout(Duration::from_secs(2)).ok()
             });
@@ -377,21 +424,30 @@ impl Desktop {
             .child(
                 row()
                     .justify_between()
-                    .child(bold("监控与权限", 29.))
+                    .child(bold("监控与服务", 29.))
                     .child(link("返回控制面板", cx, |s| s.page = Page::Home)),
             )
-            .child(heading("主板监控"))
+            .child(heading("MyDeviceCenter 服务"))
             .child(
                 row()
                     .justify_between()
                     .gap(px(18.))
                     .p(px(22.))
                     .bg(rgb(PANEL))
-                    .child(col().gap(px(7.)).child(bold("本次运行", 16.)).child(label(
-                        "授权后读取 CPU 温度、风扇转速和电压。停止后保留基础监控。",
-                        13.,
-                        MUTED,
-                    )))
+                    .child(
+                        col()
+                            .gap(px(7.))
+                            .child(bold(d.service_label(), 16.))
+                            .child(label(
+                                if d.service_running() {
+                                    "断开后停止主板采集并交还风扇控制，已应用的灯效继续运行。"
+                                } else {
+                                    "安装或启动服务需管理员确认。服务随系统启动，连接后才采集主板读数。"
+                                },
+                                13.,
+                                MUTED,
+                            )),
+                    )
                     .child(self.board_controls(cx, false)),
             )
             .child(
@@ -403,15 +459,15 @@ impl Desktop {
                     .child(
                         col()
                             .gap(px(7.))
-                            .child(bold("启动时自动请求管理员权限", 16.))
+                            .child(bold("启动时自动连接主板监控", 16.))
                             .child(label(
-                                "下次启动时请求 UAC 并连接主板。取消后仍可使用基础监控。",
+                                "仅连接已运行的服务，不会自动安装服务或应用风扇与灯效设置。",
                                 13.,
                                 MUTED,
                             )),
                     )
                     .child(
-                        tap("auto-uac", cx, |s| s.config.toggle())
+                        tap("auto-connect", cx, |s| s.config.toggle())
                             .gap(px(12.))
                             .p(px(7.))
                             .child(label(
@@ -479,7 +535,28 @@ impl Desktop {
 
     pub fn board_controls(&self, cx: &mut Context<Self>, wide: bool) -> Div {
         let d = &self.data;
-        let busy = d.pending && (!d.active.load(Ordering::Acquire) || d.board.is_none());
+        if !d.pending && !d.service_running() {
+            if d.setup_pending || !matches!(d.service, Some(State::Missing | State::Stopped)) {
+                return row().child(link(d.service_label(), cx, |s| s.page = Page::Settings));
+            }
+            let action = if d.service == Some(State::Missing) {
+                "安装服务"
+            } else {
+                "启动服务"
+            };
+            return row().child(
+                btn(action, cx, |s| {
+                    if s.page != Page::Settings {
+                        s.page = Page::Settings;
+                    } else if !s.smoke {
+                        s.data.setup();
+                    }
+                })
+                .bg(rgb(0xb4142b))
+                .border_color(rgb(RED)),
+            );
+        }
+        let busy = d.pending && !d.active.load(Ordering::Acquire);
         let action = if d.pending {
             "停止监控"
         } else if d.note.is_empty() {

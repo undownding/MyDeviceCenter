@@ -3,12 +3,10 @@ mod config;
 mod fan;
 mod home;
 mod lighting;
-mod output;
 mod picker;
 mod telemetry;
 mod widgets;
 
-use crate::worker;
 use gpui::{
     AnyElement, App, Application, Background, Bounds, Context, Div, ElementId, FocusHandle,
     FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, PathBuilder,
@@ -56,7 +54,7 @@ impl Desktop {
         window.focus(&focus);
         let config = config::Config::load();
         let mut data = Telemetry::start(cx, smoke);
-        if config.should_prompt(smoke) {
+        if config.should_connect(smoke) && data.service_running() {
             data.toggle();
         }
         Self {
@@ -185,7 +183,7 @@ impl Desktop {
                 .border_t_1()
                 .border_color(rgb(LINE))
                 .child(icon("settings", 19., MUTED))
-                .when(!self.collapsed, |d| d.child("监控与权限")),
+                .when(!self.collapsed, |d| d.child("监控与服务")),
         )
     }
 
