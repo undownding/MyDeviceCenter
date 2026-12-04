@@ -84,6 +84,7 @@ fn probe_reports_each_channel_even_when_access_is_denied() {
         "asus_get_fan_policy_inputs",
         "asus_active_instance",
         "hid_interfaces",
+        "lighting_service_active",
     ] {
         let result = report[key].as_object().unwrap();
         assert!(result.contains_key("Ok") ^ result.contains_key("Err"));

@@ -11,6 +11,7 @@ pub struct Report {
     pub asus_get_fan_policy_inputs: Result<Vec<String>, String>,
     pub asus_active_instance: Result<bool, String>,
     pub hid_interfaces: Result<Vec<HidInterface>, String>,
+    pub lighting_service_active: Result<bool, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,6 +76,7 @@ pub fn run() -> Report {
         asus_get_fan_policy_inputs: inputs,
         asus_active_instance: active,
         hid_interfaces: hid_interfaces().map_err(|e| e.to_string()),
+        lighting_service_active: crate::rgb::lighting_service_active().map_err(|e| e.to_string()),
     }
 }
 

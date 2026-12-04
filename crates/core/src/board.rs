@@ -8,6 +8,8 @@ use wmi::WMIConnection;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Report {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dram_result: Option<Result<(), String>>,
     pub fan_type: u8,
     pub fan_policy: Result<FanPolicy, String>,
     pub sensors: Result<Sensors, String>,
@@ -53,6 +55,7 @@ pub struct Channel {
 
 pub fn read(fan_type: u8) -> Report {
     Report {
+        dram_result: None,
         fan_type,
         fan_policy: fan_policy(fan_type).map_err(|e| e.to_string()),
         sensors: sensors(),
@@ -148,9 +151,10 @@ impl FanCommand {
 /// if its parent process exits unexpectedly.
 pub fn watch(
     package: &std::path::Path,
-    mut publish: impl FnMut(&Report) -> Option<FanCommand>,
+    mut publish: impl FnMut(&mut Report) -> Option<FanCommand>,
 ) -> io::Result<()> {
     let mut report = Report {
+        dram_result: None,
         fan_type: 0,
         fan_policy: fan_policy(0).map_err(|e| e.to_string()),
         sensors: Err("Waiting for sensors".into()),
@@ -171,7 +175,7 @@ pub fn watch(
             report.fan_policy = fan_policy(0).map_err(|e| e.to_string());
             last_policy = std::time::Instant::now();
         }
-        let Some(request) = publish(&report) else {
+        let Some(request) = publish(&mut report) else {
             break;
         };
         let [i, p] = FanCommand::decode(request.encode())?.encode();
@@ -182,7 +186,7 @@ pub fn watch(
     let output = child.wait_with_output()?;
     if !output.status.success() {
         report.sensors = Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
-        publish(&report);
+        publish(&mut report);
     }
     Ok(())
 }
@@ -208,11 +212,15 @@ mod tests {
     #[test]
     fn worker_report_preserves_wmi_fields_across_the_pipe() {
         let report = Report {
+            dram_result: None,
             fan_type: 0,
             fan_policy: serde_json::from_str::<FanPolicy>(
                 r#"{"ErrorCode":0,"LowLimit":200,"Mode":"PWM","Profile":"STANDARD","Source":"CPU"}"#,
             ).map_err(|e| e.to_string()),
-            sensors: Ok(Sensors { elevated:true, cpu_package_c:Some(51.), motherboard:"ASUS".into(), channels:vec![],controls:vec![],applied:None,control_error:None }),
+            sensors: Ok(Sensors {
+                elevated:true, cpu_package_c:Some(51.), motherboard:"ASUS".into(),
+                channels:vec![],controls:vec![],applied:None,control_error:None
+            }),
         };
         let mut bytes = serde_json::to_vec(&report).unwrap();
         bytes.push(b'\n');

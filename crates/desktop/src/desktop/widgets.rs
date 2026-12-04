@@ -110,6 +110,7 @@ pub fn link(
 
 #[derive(Clone, Copy)]
 pub enum Drag {
+    StripLength,
     Brightness,
     Speed,
     Duty,
@@ -147,6 +148,7 @@ impl Desktop {
         let y = (f32::from(pos.y - b.origin.y) / f32::from(b.size.height).max(1.)).clamp(0., 1.);
         let pct = (100. * x).round() as u8;
         match kind {
+            Drag::StripLength => self.lights.leds = (x * 119.).round() as u8 + 1,
             Drag::Brightness | Drag::Speed => {
                 let l = self.edit_effect();
                 if matches!(kind, Drag::Brightness) {

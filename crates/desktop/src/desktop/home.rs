@@ -248,7 +248,7 @@ impl Desktop {
                                 format!(
                                     "{} · {}",
                                     d.hid("046A:01BC"),
-                                    if self.lights.sync[3] {
+                                    if self.lights.sync[1] {
                                         "同步预览"
                                     } else {
                                         "独立预览"

@@ -15,7 +15,7 @@
 - 文件或字段缺失时默认关闭。文件无法解析或字段类型不正确时跳过自动请求，设置页会显示警告。修复文件后再保存。
 - 组件齐全时，主窗口通过 Windows 的 `runas` 请求启动主板采集进程。用户取消后继续使用基础监控，本次不会自动重试。下次正常启动仍按配置执行。
 - 解压便携包时保留 EXE 旁的 `target/LibreHardwareMonitor-0.9.6.zip`。源码构建可用 `.\scripts\fetch-lhm.ps1` 准备此文件。缺少文件时直接提示，不弹 UAC。采集端会在加载前校验 SHA-256。
-- 权限只用于主板会话。应用不会保存管理员凭据、创建开机任务或随启动重放风扇和灯光设置。PawnIO 的安装与驱动状态需单独检查。
+- 主板会话负责主板采集、风扇控制和可选的内存调色。应用不会保存管理员凭据、创建开机任务或随启动重放风扇和灯光设置。PawnIO 的安装与驱动状态需单独检查。
 
 ## 风扇调节
 
@@ -25,13 +25,43 @@
 
 当前写入范围限于 TX GAMING B860M WIFI 上的 Nuvoton NCT6701D，控制索引为 0 至 6。通道编号对应传感器索引，不能据此推断具体物理插座。控制请求下限为 40%，并尊重接口的最低值。CPU 包温达到 75 °C 时下限升至 75%，达到 85 °C 时请求全速。这些是本程序的保护阈值。
 
-主板进程对每次采样只接受恢复自动控制或指定通道及占空比的两字节回复。采集脚本再次核对温度和转速。切换通道、反馈失效、控制会话断开或等待指令超过 6 秒时，脚本尝试调用 LibreHardwareMonitor 的 [IControl.SetDefault](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/IControl.cs)。进程被强制终止时无法保证清理代码执行。首次使用应在现场观察温度与转速，确认恢复自动控制有效。
+主板进程每次采样后接收固定六字节。前两字节表示恢复自动控制或指定通道及占空比，后四字节仅允许空请求或一次内存颜色请求。采集脚本再次核对温度和转速。切换通道、反馈失效、控制会话断开或等待指令超过 6 秒时，脚本尝试调用 LibreHardwareMonitor 的 [IControl.SetDefault](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/IControl.cs)。进程被强制终止时无法保证清理代码执行。首次使用应在现场观察温度与转速，确认恢复自动控制有效。
 
-## Aura 与 CHERRY
+## 原生灯光与实测范围
 
-在 **灯效 & Aura Sync** 中选择同步设备，编辑颜色和灯效，再点 **应用到设备**。程序尝试通过本机 Aura SDK 接管灯光，显示 SDK 成功应用的设备类别。要换一组设置，先点 **释放 Aura 控制权**，再重新应用。SDK 切换控制模式可能影响其他灯光软件。设备类型、颜色编码及会话释放分别参见 ASUS 的[设备接口](https://www.asus.com/microsite/aurareadydevportal/interface_aura_service_lib_1_1_i_aura_sdk.html)、[灯光示例](https://www.asus.com/microsite/aurareadydevportal/tutorial_python.html)和[释放接口](https://www.asus.com/microsite/aurareadydevportal/interface_aura_service_lib_1_1_i_aura_sdk2.html)。
+在 **灯效同步 → 同步设备** 选择目标，切到 **同步灯效** 编辑颜色和亮度，再点 **应用到设备**。CHERRY 页面也能单独应用整盘灯效。主板和键盘由 Rust 的 `hidapi` 直接控制，内存由已授权的主板进程经 PawnIO 访问。运行时无需 Aura SDK 或 OpenRGB。温度和转速传感器只提供读数。
 
-CHERRY MX 1.1 TKL 的 HID 连接状态、87 键逐键预览和实际灯光输出是三个独立能力。整键盘输出要求 Aura SDK 枚举到匹配型号的键盘并提供可用灯珠。逐键配色仅在界面预览。没有匹配设备时，检查 LightingService 和设备兼容性。
+| 设备 | 本机验证 | 输出边界 |
+| --- | --- | --- |
+| 主板 ARGB | `0B05:19AF`，固件 `AULA3-AR32-0309` 返回 3 路 ARGB、0 个固定灯区。逐路发送后确认机箱灯变成低亮度橙色 | 选择全部或 1、2、3 号接针，每路 1 至 120 颗，默认 20 颗。仅向固件报告的分区写入 |
+| CHERRY MX 1.1 TKL | `046A:01BC` 收到恒亮回复，实体键盘已确认显示低亮度青蓝色 | 整盘使用键盘内置模式。恒亮以外的模式尚未逐项实测。闪烁跳过键盘，87 键逐键编辑仅预览 |
+| 内存 RGB | 两条 XPG DDR5 型号已核实。最近一次设置进程返回失败，尚未确认变色 | 实验性恒亮和关闭，默认不勾选。仅在识别到两个匹配的 ENE 灯控设备后发送颜色 |
+
+### 内存调色
+
+勾选 **内存 RGB** 后选择恒亮和颜色，点击 **应用到设备**。主板监控未连接时会先请求 Windows 授权。已连接时复用现有进程。应用只在本次操作发送内存颜色，读回模式和颜色后在右侧显示结果。动画模式会跳过内存。若显示回读失败，部分灯珠可能已发生变化。
+
+- 目标配置为两条 `AX5U6400C3232G-DBROG`。需安装已匹配的 x64 PawnIO 2.2.0，库路径为 `C:\Program Files\PawnIO\PawnIOLib.dll`。库或模块的 SHA-256 不匹配时拒绝加载。
+- `scripts/fetch-lhm.ps1` 下载后自动提取 `target/SmbusI801.bin`。已有 LibreHardwareMonitor 0.9.6 ZIP 时可以单独运行 `scripts/prepare-smbus.ps1`。便携包包含该模块和原始 ZIP，不会安装驱动。
+- 访问前获取 `Global\Access_SMBUS.HTP.Method` 互斥锁。仅尝试已经分配地址的 ENE 设备。校验芯片标识、灯珠数量及内存分区，拒绝未知控制器。不会写 SPD、重映射地址或提交掉电保存。退出或重启后的颜色由硬件决定。
+- 参考 [PawnIO I801 模块](https://github.com/namazso/PawnIO.Modules/blob/master/SmbusI801.p)、[OpenRGB ENE 识别](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/ENESMBusController/ENESMBusControllerDetect.cpp)与[颜色排列](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/ENESMBusController/ENESMBusController.cpp)。
+
+### 服务冲突与停止行为
+
+当 LightingService 正在运行时，应用跳过主板与内存输出并报告原因，仍可单独向 CHERRY 发送灯效。可在 Windows 服务管理器临时停止 LightingService，结束直连后按原状态恢复。若未安装该服务则无需此步骤。应用只查询服务状态，主板写入还需取得 `Global\asusaurausb` 互斥锁。避免与其他灯光控制工具同时操作同一设备。
+
+主板采用运行时直接模式，不发送保存配置或关机灯效命令。动画按帧刷新，**停止发送** 结束动画并释放句柄，设备可能保留最后一帧。CHERRY 只在点击应用时发送一次模式设置，键盘可能保留该设置。设备间速度和色相由各自控制器决定，不保证逐帧一致。
+
+### 协议与复测
+
+本机 CHERRY 的两个厂商集合都有 `FF1C:0092` 用途。仅选报告 ID 为 4、含 63 字节负载的集合，跳过 9 字节短报告和普通键盘输入集合。主板使用 `FF72:00A1` 的 65 字节报告。打开后核对固件和配置表，再按分区发送颜色，每包最多 20 颗。协议参考 OpenRGB 的 [ASUS USB 传输](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/AsusAuraUSBController/AsusAuraUSBController/AsusAuraUSBController.cpp)、[主板分区](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/AsusAuraUSBController/AsusAuraUSBController/AsusAuraMainboardController.cpp)和 [CHERRY 模式报文](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/CherryKeyboardController/CherryKeyboardController.cpp)。
+
+下面两条命令会实际改变灯光。按需单独运行，主板测试会依次点亮固件报告的固定灯区和各接针前 20 颗灯珠。普通测试不会执行这些操作。
+
+```powershell
+cargo run --locked -p mdc-core --example rgb_test -- --cherry-cyan
+cargo run --locked -p mdc-core --example rgb_test -- --board-then-strips
+```
 
 ## 验证方式
 

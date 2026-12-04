@@ -2656,10 +2656,13 @@ name = "mdc-core"
 version = "0.1.0"
 dependencies = [
  "hidapi",
+ "libloading",
  "nvml-wrapper",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sysinfo",
+ "windows-sys 0.61.2",
  "wmi",
 ]
 

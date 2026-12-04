@@ -1,9 +1,9 @@
 mod assets;
-mod aura;
 mod config;
 mod fan;
 mod home;
 mod lighting;
+mod output;
 mod picker;
 mod telemetry;
 mod widgets;
@@ -162,7 +162,7 @@ impl Desktop {
         for (idx, (page, name, glyph)) in [
             (Page::Home, "控制面板", "home"),
             (Page::Fan, "风扇调节", "fan"),
-            (Page::Sync, "灯效 & Aura Sync", "lighting"),
+            (Page::Sync, "灯效同步", "lighting"),
             (Page::Keyboard, "CHERRY 键盘", "keyboard"),
         ]
         .into_iter()

@@ -1,9 +1,13 @@
-//! Read-only hardware monitoring and capability detection.
+//! Hardware monitoring, capability detection and explicit device controls.
 
 #[cfg(windows)]
 pub mod board;
 #[cfg(windows)]
+pub mod dram;
+#[cfg(windows)]
 pub mod probe;
+#[cfg(windows)]
+pub mod rgb;
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 

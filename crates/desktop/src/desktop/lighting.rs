@@ -11,7 +11,7 @@ const EFFECTS: [(&str, &str); 6] = [
 pub const SWATCH: [u32; 8] = [
     RED, 0xff8619, 0xffd400, 0x3ff5ae, 0x12e1ed, 0x4966ff, 0xbc43fe, 0xffffff,
 ];
-const DEVICES: [&str; 4] = ["主板", "内存", "灯带", "键盘"];
+const DEVICES: [&str; 3] = ["主板 ARGB", "CHERRY 键盘", "内存 RGB"];
 
 #[derive(Clone, Copy)]
 pub struct Effect {
@@ -23,14 +23,29 @@ pub struct Effect {
 impl Default for Effect {
     fn default() -> Self {
         Self {
-            mode: 4,
-            color: RED,
-            brightness: 85,
+            mode: 0,
+            color: 0xff4400,
+            brightness: 100,
             speed: 50,
         }
     }
 }
 impl Effect {
+    pub(super) fn keyboard_mode(self) -> Option<mdc_core::rgb::KeyboardMode> {
+        use mdc_core::rgb::KeyboardMode::*;
+        match self.mode {
+            0 => Some(Static),
+            1 => Some(Breathing),
+            3 => Some(Spectrum),
+            4 => Some(Wave),
+            5 => Some(Off),
+            _ => None,
+        }
+    }
+    pub(super) fn animated(self) -> bool {
+        (1..5).contains(&self.mode)
+    }
+
     pub(super) fn hardware_color(self, pos: f32, secs: f32) -> u32 {
         if self.mode == 5 {
             0
@@ -62,8 +77,10 @@ fn scale(color: u32, p: f32) -> u32 {
 }
 type Paint = [Option<u32>; 87];
 pub struct Lights {
-    pub sync: [bool; 4],
-    aura: Effect,
+    pub sync: [bool; 3],
+    pub leds: u8,
+    header: u8,
+    shared: Effect,
     local: Effect,
     per_key: bool,
     paint: Paint,
@@ -72,8 +89,10 @@ pub struct Lights {
 impl Default for Lights {
     fn default() -> Self {
         Self {
-            sync: [true; 4],
-            aura: Effect::default(),
+            sync: [true, true, false],
+            leds: 20,
+            header: 0,
+            shared: Effect::default(),
             local: Effect::default(),
             per_key: false,
             paint: [None; 87],
@@ -83,17 +102,21 @@ impl Default for Lights {
 }
 impl Lights {
     fn keyboard(&self) -> Effect {
-        if self.sync[3] { self.aura } else { self.local }
+        if self.sync[1] {
+            self.shared
+        } else {
+            self.local
+        }
     }
     fn detach(&mut self) {
-        if self.sync[3] {
-            self.local = self.aura;
-            self.sync[3] = false;
+        if self.sync[1] {
+            self.local = self.shared;
+            self.sync[1] = false;
         }
     }
     fn toggle(&mut self, i: usize) {
         self.sync[i] = !self.sync[i];
-        if i == 3 && self.sync[i] {
+        if i == 1 && self.sync[i] {
             self.per_key = false
         }
     }
@@ -166,7 +189,7 @@ impl Desktop {
             self.lights.detach();
             &mut self.lights.local
         } else {
-            &mut self.lights.aura
+            &mut self.lights.shared
         }
     }
     pub fn set_color(&mut self, color: u32) {
@@ -204,29 +227,26 @@ impl Desktop {
         kb
     }
     fn device(&self, i: usize, w: f32) -> Div {
-        let mut art = row().justify_center().h(px(w)).w_full();
-        art = match i {
-            0 => art.child(self.board_art(w)),
-            1 => art.child(icon("ram", w * 0.71, MUTED)),
-            2 => art.child(icon("strip", w * 0.65, MUTED)),
-            _ => art.child(self.mini_keyboard(w * 1.24)),
-        };
-        art
+        let art = row().justify_center().h(px(w)).w_full();
+        if i == 0 {
+            art.child(self.board_art(w))
+        } else if i == 1 {
+            art.child(self.mini_keyboard(w * 1.55))
+        } else {
+            art.child(icon("ram", w * 0.7, MUTED))
+        }
     }
     fn tabs(&self, cx: &mut Context<Self>) -> Div {
-        col()
-            .gap(px(30.))
-            .child(bold("灯效 & Aura Sync", 29.))
-            .child(
-                row()
-                    .child(tab("同步设备", self.page == Page::Sync, cx, |s| {
-                        s.page = Page::Sync
-                    }))
-                    .child(tab("Aura 灯效", self.page == Page::Effects, cx, |s| {
-                        s.page = Page::Effects
-                    }))
-                    .child(tab("CHERRY 键盘", false, cx, |s| s.page = Page::Keyboard)),
-            )
+        col().gap(px(30.)).child(bold("灯效同步", 29.)).child(
+            row()
+                .child(tab("同步设备", self.page == Page::Sync, cx, |s| {
+                    s.page = Page::Sync
+                }))
+                .child(tab("同步灯效", self.page == Page::Effects, cx, |s| {
+                    s.page = Page::Effects
+                }))
+                .child(tab("CHERRY 键盘", false, cx, |s| s.page = Page::Keyboard)),
+        )
     }
     fn led(&self, t: f32) -> Div {
         let mut strip = row().w_full().h(px(3.));
@@ -235,7 +255,7 @@ impl Desktop {
                 div()
                     .flex_1()
                     .h_full()
-                    .bg(rgb(self.lights.aura.lit(i as f32 / 30., t))),
+                    .bg(rgb(self.lights.shared.lit(i as f32 / 30., t))),
             )
         }
         strip
@@ -246,17 +266,23 @@ impl Desktop {
         let mut cards = row().gap(px(16.));
         let models = [
             self.data.board_name(),
-            "系统内存",
-            "Addressable LED Strip",
             "CHERRY MX 1.1 TKL",
+            "XPG DDR5 · ENE",
         ];
         let status = [
-            self.data.hid("0B05:19AF"),
-            "预览",
-            "预览",
+            if self.data.lighting_busy() {
+                "服务占用"
+            } else {
+                self.data.hid("0B05:19AF")
+            },
             self.data.hid("046A:01BC"),
+            if self.data.lighting_busy() {
+                "服务占用"
+            } else {
+                "实验性 · 需授权"
+            },
         ];
-        for i in 0..4 {
+        for i in 0..DEVICES.len() {
             let checked = l.sync[i];
             cards = cards.child(
                 tap(("device", i), cx, move |s| s.lights.toggle(i))
@@ -303,17 +329,17 @@ impl Desktop {
                 row()
                     .justify_between()
                     .child(heading("选择同步设备"))
-                    .child(label(format!("已选 {count} / 4"), 14., MUTED)),
+                    .child(label(format!("已选 {count} / 3"), 14., MUTED)),
             )
             .child(
                 row()
                     .justify_between()
                     .child(btn(
-                        if count == 4 { "取消全选" } else { "全选" },
+                        if count == 3 { "取消全选" } else { "全选" },
                         cx,
                         move |s| {
-                            s.lights.sync = [count != 4; 4];
-                            if count != 4 {
+                            s.lights.sync = [count != 3; 3];
+                            if count != 3 {
                                 s.lights.per_key = false;
                             }
                         },
@@ -321,6 +347,20 @@ impl Desktop {
                     .child(link("设置同步灯效", cx, |s| s.page = Page::Effects)),
             )
             .child(cards)
+            .when(self.data.lighting_busy(), |d| {
+                d.child(div().text_color(rgb(0xffc48a)).text_size(px(14.)).child(
+                    "LightingService 正在运行。请先暂停该服务再控制主板 ARGB 和内存，键盘可独立应用。",
+                ))
+            })
+            .child(
+                row()
+                    .p(px(18.))
+                    .bg(rgb(PANEL))
+                    .gap(px(14.))
+                    .child(icon("ram", 26., MUTED))
+                    .child(label("内存 RGB", 15., TEXT))
+                    .child(label("仅恒亮和关闭。应用时通过主板进程请求权限，成功后核对两条内存的颜色。", 13., MUTED)),
+            )
             .child(
                 row()
                     .justify_between()
@@ -330,7 +370,7 @@ impl Desktop {
                     .child(label(
                         format!(
                             "{}    ·    亮度 {}%",
-                            EFFECTS[l.aura.mode].0, l.aura.brightness
+                            EFFECTS[l.shared.mode].0, l.shared.brightness
                         ),
                         14.,
                         MUTED,
@@ -344,7 +384,7 @@ impl Desktop {
                     .p(px(22.))
                     .child(heading("CHERRY MX 1.1 TKL"))
                     .child(label(
-                        if l.sync[3] {
+                        if l.sync[1] {
                             "跟随同步灯效"
                         } else {
                             "使用独立配色"
@@ -359,6 +399,9 @@ impl Desktop {
     fn modes(&self, e: Effect, cx: &mut Context<Self>) -> Div {
         let mut modes = row().w_full().gap(px(3.));
         for (i, (name, glyph)) in EFFECTS.iter().copied().enumerate() {
+            if self.page == Page::Keyboard && i == 2 {
+                continue;
+            }
             let color = if e.mode == i { CYAN } else { MUTED };
             modes = modes.child(
                 tap(("effect", i), cx, move |s| s.edit_effect().mode = i)
@@ -437,34 +480,73 @@ impl Desktop {
             ));
         }
         let running = self.data.lighting_session.is_some();
-        if !painting || running {
-            let keyboard = self.page == Page::Keyboard;
-            let mask = if keyboard {
-                8
-            } else {
-                self.lights
-                    .sync
-                    .iter()
-                    .enumerate()
-                    .fold(0u8, |m, (i, on)| m | ((*on as u8) << i))
+        if self.page != Page::Keyboard {
+            let targets = output::Targets {
+                keyboard: self.lights.sync[1],
+                memory: self.lights.sync[2],
+                strips: self.lights.sync[0],
+                header: self.lights.header,
+                leds: self.lights.leds,
             };
+            if targets.strips {
+                let mut headers = row().gap(px(6.));
+                for (i, name) in ["全部", "1", "2", "3"].into_iter().enumerate() {
+                    headers = headers.child(
+                        btn(name, cx, move |s| s.lights.header = i as u8)
+                            .when(self.lights.header == i as u8, |d| {
+                                d.border_color(rgb(CYAN)).text_color(rgb(CYAN))
+                            }),
+                    );
+                }
+                panel = panel
+                    .child(label("ARGB 接针", 13., MUTED))
+                    .child(headers)
+                    .child(slider(
+                        "每路灯珠数",
+                        Drag::StripLength,
+                        ((targets.leds - 1) as f32 * 100. / 119.).round() as u8,
+                        targets.leds.to_string(),
+                        cx,
+                    ));
+            }
+            if targets.memory {
+                let hint = if !self.data.dram_note.is_empty() {
+                    self.data.dram_note.as_str()
+                } else if e.animated() {
+                    "内存仅支持恒亮与关闭，本次将跳过"
+                } else {
+                    "内存调色需要主板权限，首次应用时可能请求 UAC"
+                };
+                panel = panel.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(MUTED))
+                        .child(hint.to_owned()),
+                );
+            }
             panel = panel
                 .child(btn(
                     if running {
-                        "释放 Aura 控制权"
+                        "停止发送"
                     } else {
                         "应用到设备"
                     },
                     cx,
                     move |s| {
                         if !s.smoke {
-                            s.data.apply_aura(mask, e)
+                            s.data.apply_lighting(targets, e)
                         }
                     },
                 ))
                 .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
                     if self.data.lighting_note.is_empty() {
-                        "应用将由 Aura SDK 接管灯光。退出时释放控制权。".to_owned()
+                        if targets.strips && self.data.lighting_busy() {
+                            "LightingService 正在运行，主板和内存将跳过。".to_owned()
+                        } else if targets.keyboard && e.keyboard_mode().is_none() {
+                            "CHERRY 不支持闪烁，应用时将跳过键盘。".to_owned()
+                        } else {
+                            "应用后设备可能保留最后一次设置。".to_owned()
+                        }
                     } else {
                         self.data.lighting_note.clone()
                     },
@@ -480,7 +562,7 @@ impl Desktop {
     }
 
     pub fn effects(&self, w: f32, window: &Window, cx: &mut Context<Self>) -> Div {
-        let e = self.lights.aura;
+        let e = self.lights.shared;
         let t = self.animation(e, window);
         let mut previews = row().gap(px(10.));
         for (i, kind) in DEVICES.iter().enumerate() {
@@ -614,18 +696,50 @@ impl Desktop {
                         .child(btn("清空", cx, |s| s.lights.paint(&[]))),
                 );
         } else {
-            left = left
-                .child(heading("基本灯效"))
-                .child(self.modes(e, cx))
-                .child(label(
-                    if l.sync[3] {
-                        "跟随 Aura 同步，编辑后切换为独立预览。"
-                    } else {
-                        "独立配色，不影响其他设备。"
-                    },
-                    13.,
-                    DIM,
-                ));
+            let running = self.data.lighting_session.is_some();
+            let mut actions = row().justify_between().child(heading("基本灯效"));
+            if running || e.keyboard_mode().is_some() {
+                actions = actions.child(
+                    btn(
+                        if running {
+                            "停止发送"
+                        } else {
+                            "应用到键盘"
+                        },
+                        cx,
+                        move |s| {
+                            if !s.smoke {
+                                s.data.apply_lighting(
+                                    output::Targets {
+                                        keyboard: true,
+                                        memory: false,
+                                        strips: false,
+                                        header: 0,
+                                        leds: 0,
+                                    },
+                                    e,
+                                );
+                            }
+                        },
+                    )
+                    .border_color(rgb(CYAN)),
+                );
+            }
+            let hint = if !running && e.keyboard_mode().is_none() {
+                "同步灯效为闪烁，键盘不支持。请选择其他灯效。"
+            } else if !self.data.lighting_note.is_empty() {
+                &self.data.lighting_note
+            } else if l.sync[1] {
+                "跟随同步灯效，编辑后切换为独立预览。"
+            } else {
+                "独立配色。应用后键盘可能保留当前灯效。"
+            };
+            left = left.child(actions).child(self.modes(e, cx)).child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(MUTED))
+                    .child(hint.to_owned()),
+            );
         }
         col()
             .gap(px(21.))
@@ -638,7 +752,7 @@ impl Desktop {
                             .gap(px(19.))
                             .child(link("同步设备", cx, |s| s.page = Page::Sync))
                             .child(
-                                tap("follow", cx, |s| s.lights.toggle(3))
+                                tap("follow", cx, |s| s.lights.toggle(1))
                                     .gap(px(10.))
                                     .child("参与灯效同步")
                                     .child(
@@ -648,12 +762,12 @@ impl Desktop {
                                             .px(px(3.))
                                             .bg(rgb(LINE))
                                             .rounded(px(3.))
-                                            .when(l.sync[3], |d| d.justify_end())
+                                            .when(l.sync[1], |d| d.justify_end())
                                             .child(
                                                 div()
                                                     .size(px(15.))
                                                     .rounded(px(2.))
-                                                    .bg(rgb(if l.sync[3] { CYAN } else { DIM })),
+                                                    .bg(rgb(if l.sync[1] { CYAN } else { DIM })),
                                             ),
                                     ),
                             ),
@@ -671,7 +785,7 @@ impl Desktop {
                     .child(div().flex_1())
                     .child(label(
                         format!(
-                            "{}    ·    逐键仅预览，整盘需 Aura SDK 支持",
+                            "{}    ·    整盘 HID 直连，逐键仅预览",
                             self.data.hid("046A:01BC")
                         ),
                         13.,
@@ -703,6 +817,14 @@ fn group_keys(names: &[&str]) -> Vec<usize> {
 mod tests {
     use super::*;
     #[test]
+    fn solid_default_has_no_animation_or_dimming() {
+        let e = Effect::default();
+        assert!(!e.animated());
+        assert_eq!(e.hardware_color(0., 0.), 0xff4400);
+        assert_eq!(e.hardware_color(1., 65.), 0xff4400);
+        assert_eq!(Lights::default().sync, [true, true, false]);
+    }
+    #[test]
     fn tkl_is_complete() {
         let keys = layout();
         assert_eq!(keys.len(), 87);
@@ -712,10 +834,10 @@ mod tests {
     #[test]
     fn custom_edits_do_not_overwrite_sync() {
         let mut lights = Lights::default();
-        lights.aura.color = 0x123456;
+        lights.shared.color = 0x123456;
         lights.detach();
         lights.paint(&[2]);
-        assert!(!lights.sync[3]);
+        assert!(!lights.sync[1]);
         assert_eq!(lights.paint[2], Some(0x123456));
         assert_eq!(lights.undo[0][2], None);
     }

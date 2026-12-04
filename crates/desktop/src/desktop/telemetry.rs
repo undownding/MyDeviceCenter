@@ -16,11 +16,11 @@ enum Event {
     Error(String),
     Board(
         Box<board::Report>,
-        std::sync::mpsc::SyncSender<board::FanCommand>,
+        std::sync::mpsc::SyncSender<worker::Request>,
     ),
     Stopped(String),
-    AuraLive(u8),
-    AuraStopped(String),
+    LightingLive(String),
+    LightingStopped(String),
     Timeout,
 }
 
@@ -32,6 +32,9 @@ pub struct Telemetry {
     pub time: String,
     pub note: String,
     pub lighting_note: String,
+    pub dram_note: String,
+    dram_pending: bool,
+    dram_color: Option<mdc_core::dram::Color>,
     pub lighting_session: Option<Arc<AtomicBool>>,
     active: Arc<AtomicBool>,
     pending: bool,
@@ -109,8 +112,18 @@ impl Telemetry {
                             Event::Error(err) => d.error = Some(err),
                             Event::Board(b, reply) => {
                                 if d.active.load(Ordering::Acquire) {
+                                    if let Some(result) = &b.dram_result {
+                                        d.dram_pending = false;
+                                        d.dram_note = match result {
+                                            Ok(()) => "两条内存颜色回读一致".into(),
+                                            Err(e) => format!("内存未确认。{e}"),
+                                        };
+                                    }
                                     d.board = Some(b);
-                                    let _ = reply.send(ui.fan.request(d));
+                                    let _ = reply.send(worker::Request {
+                                        fan: ui.fan.request(d),
+                                        color: d.dram_color.take(),
+                                    });
                                 }
                             }
                             Event::Stopped(note) => {
@@ -129,17 +142,15 @@ impl Telemetry {
                                         .cloned()
                                         .unwrap_or_else(|| "主板采集进程已退出".into())
                                 };
+                                if d.dram_pending {
+                                    d.dram_color = None;
+                                    d.dram_pending = false;
+                                    d.dram_note = format!("内存调色未确认。{}", d.note);
+                                }
                                 d.board = None;
                             }
-                            Event::AuraLive(mask) => {
-                                let names = ["主板", "内存", "灯带", "CHERRY"]
-                                    .into_iter()
-                                    .enumerate()
-                                    .filter_map(|(i, name)| (mask & (1 << i) != 0).then_some(name))
-                                    .collect::<Vec<_>>();
-                                d.lighting_note = format!("SDK 已应用至 {}", names.join("、"));
-                            }
-                            Event::AuraStopped(note) => {
+                            Event::LightingLive(note) => d.lighting_note = note,
+                            Event::LightingStopped(note) => {
                                 d.lighting_session = None;
                                 d.lighting_note = note;
                             }
@@ -170,41 +181,66 @@ impl Telemetry {
             time: "--:--:--".into(),
             note: String::new(),
             lighting_note: String::new(),
+            dram_note: String::new(),
+            dram_pending: false,
+            dram_color: None,
             lighting_session: None,
             active: Default::default(),
             pending: false,
             tx,
         }
     }
-    pub fn apply_aura(&mut self, mask: u8, effect: lighting::Effect) {
+    pub fn apply_lighting(&mut self, targets: output::Targets, effect: lighting::Effect) {
         if let Some(active) = &self.lighting_session {
             active.store(false, Ordering::Release);
-            self.lighting_note = "正在释放灯效控制权".into();
+            self.lighting_note = "正在停止灯效输出".into();
             return;
         }
-        if mask == 0 {
-            self.lighting_note = "请先选择同步设备".into();
+        if targets.memory && !self.dram_pending {
+            self.dram_note = if effect.animated() {
+                "内存仅支持恒亮和关闭，本次已跳过".into()
+            } else if mdc_core::rgb::lighting_service_active().unwrap_or(true) {
+                "请确认 LightingService 已停止后再调节内存".into()
+            } else if worker::resource("target/SmbusI801.bin").is_none() {
+                "缺少内存控制组件，请运行 scripts/prepare-smbus.ps1".into()
+            } else {
+                if !self.pending {
+                    self.toggle();
+                }
+                if self.pending && self.active.load(Ordering::Acquire) {
+                    let [_, r, g, b] = effect.hardware_color(0., 0.).to_be_bytes();
+                    self.dram_color = Some(mdc_core::dram::Color([r, g, b]));
+                    self.dram_pending = true;
+                    "正在等待主板进程确认内存颜色".into()
+                } else {
+                    format!("内存调色未启动。{}", self.note)
+                }
+            }
+        }
+        if !targets.strips && !targets.keyboard {
+            self.lighting_note = if targets.memory {
+                String::new()
+            } else {
+                "请先选择同步设备".into()
+            };
             return;
         }
         let active = Arc::new(AtomicBool::new(true));
         self.lighting_session = Some(active.clone());
-        self.lighting_note = "正在连接 Aura SDK".into();
+        self.lighting_note = "正在连接灯控 HID".into();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let notify = tx.clone();
-            let result = aura::run(mask, effect, &active, move |bits| {
-                let _ = notify.send_blocking(Event::AuraLive(bits));
+            let note = output::run(targets, effect, &active, |s| {
+                let _ = tx.send_blocking(Event::LightingLive(s));
             });
-            let note = match result {
-                Ok(()) => "已释放灯效控制权".into(),
-                Err(_) if !active.load(Ordering::Acquire) => "已停止灯效".into(),
-                Err(e) if e.to_string().contains("No selected device") => {
-                    "Aura SDK 未提供所选设备，请检查 LightingService 和设备兼容性。".into()
-                }
-                Err(e) => format!("灯效未能应用。请检查 Aura SDK 和 LightingService。{e}"),
-            };
-            let _ = tx.send_blocking(Event::AuraStopped(note));
+            let _ = tx.send_blocking(Event::LightingStopped(note));
         });
+    }
+
+    pub fn lighting_busy(&self) -> bool {
+        self.probe
+            .as_ref()
+            .is_some_and(|p| matches!(p.lighting_service_active, Ok(true)))
     }
 
     pub fn sensors(&self) -> Option<&board::Sensors> {

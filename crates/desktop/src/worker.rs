@@ -1,6 +1,7 @@
 //! The normal process owns the pipe. The elevated peer accepts only a bounded
-//! two-byte fan request in response to each sensor report.
+//! six-byte response with one fan request and an optional one-shot RGB color.
 use mdc_core::board::{self, FanCommand, Report};
+use mdc_core::dram::{self, Color};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -25,6 +26,29 @@ use windows_sys::Win32::{
     },
     UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Request {
+    pub fan: FanCommand,
+    pub color: Option<Color>,
+}
+
+impl Request {
+    fn encode(self) -> [u8; 6] {
+        let [index, duty] = self.fan.encode();
+        let [r, g, b] = self.color.map(|c| c.0).unwrap_or_default();
+        [index, duty, u8::from(self.color.is_some()), r, g, b]
+    }
+    fn decode([index, duty, flag, r, g, b]: [u8; 6]) -> Option<Self> {
+        let fan = FanCommand::decode([index, duty]).ok()?;
+        let color = match flag {
+            0 if [r, g, b] == [0; 3] => None,
+            1 => Some(Color([r, g, b])),
+            _ => return None,
+        };
+        Some(Self { fan, color })
+    }
+}
 
 pub fn resource(relative: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -77,7 +101,7 @@ pub fn check() -> io::Result<()> {
                 .and_then(|p| p.profile.as_deref())
         );
         count += 1;
-        (count < 2).then_some(FanCommand::Automatic)
+        (count < 2).then_some(Request::default())
     })?;
     if count != 2 {
         return Err(io::Error::other(format!("No second board report: {error}")));
@@ -87,7 +111,7 @@ pub fn check() -> io::Result<()> {
 
 pub fn connect(
     active: &AtomicBool,
-    mut publish: impl FnMut(Report) -> Option<FanCommand>,
+    mut publish: impl FnMut(Report) -> Option<Request>,
 ) -> io::Result<()> {
     exchange(active, &mut publish, |id| {
         let exe = wide(std::env::current_exe()?);
@@ -113,7 +137,7 @@ pub fn connect(
 
 fn exchange(
     active: &AtomicBool,
-    publish: &mut impl FnMut(Report) -> Option<FanCommand>,
+    publish: &mut impl FnMut(Report) -> Option<Request>,
     launch: impl FnOnce(Uuid) -> io::Result<()>,
 ) -> io::Result<()> {
     let id = Uuid::new_v4();
@@ -185,7 +209,32 @@ pub fn serve(arg: &str) -> io::Result<()> {
     let mut pipe = open_peer(id, expected)?;
     let archive = resource("target/LibreHardwareMonitor-0.9.6.zip")
         .ok_or_else(|| io::Error::other("Missing LibreHardwareMonitor package"))?;
-    board::watch(&archive, |report| reply(&mut pipe, report))
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut busy = false;
+    board::watch(&archive, |report| {
+        report.dram_result = rx.try_recv().ok();
+        if report.dram_result.is_some() {
+            busy = false;
+        }
+        let request = reply(&mut pipe, report)?;
+        if let Some(color) = request.color
+            && !busy
+        {
+            busy = true;
+            let tx = tx.clone();
+            // Keep SMBus latency off the fan heartbeat. No paths or bus addresses cross the pipe.
+            std::thread::spawn(move || {
+                let result = resource("target/SmbusI801.bin")
+                    .ok_or_else(|| {
+                        io::Error::other("缺少 SmbusI801.bin，请运行 scripts/prepare-smbus.ps1")
+                    })
+                    .and_then(|m| dram::apply(&m, color))
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(result);
+            });
+        }
+        Some(request.fan)
+    })
 }
 
 fn open_peer(id: Uuid, expected: u32) -> io::Result<File> {
@@ -203,13 +252,13 @@ fn open_peer(id: Uuid, expected: u32) -> io::Result<File> {
     Ok(pipe)
 }
 
-fn reply(pipe: &mut File, report: &Report) -> Option<FanCommand> {
+fn reply(pipe: &mut File, report: &Report) -> Option<Request> {
     let handle = pipe.as_raw_handle();
     let mut bytes = serde_json::to_vec(report).ok()?;
     bytes.push(b'\n');
     pipe.write_all(&bytes).ok()?;
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut buf = [0; 2];
+    let mut buf = [0; 6];
     loop {
         let mut available = 0;
         // SAFETY: query only the byte count on this open pipe.
@@ -227,18 +276,31 @@ fn reply(pipe: &mut File, report: &Report) -> Option<FanCommand> {
         {
             return None;
         }
-        if available >= 2 {
+        if available >= 6 {
             break;
         }
         std::thread::sleep(Duration::from_millis(12));
     }
     pipe.read_exact(&mut buf).ok()?;
-    FanCommand::decode(buf).ok()
+    Request::decode(buf)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb_is_opt_in_and_never_changes_fan_validation() {
+        let r = Request {
+            fan: FanCommand::Duty(2, 65),
+            color: Some(Color([255, 68, 0])),
+        };
+        assert_eq!(Request::decode(r.encode()), Some(r));
+        assert_eq!(Request::default().encode(), [255, 0, 0, 0, 0, 0]);
+        assert_eq!(Request::decode([255, 0, 0, 1, 0, 0]), None);
+        assert_eq!(Request::decode([255, 0, 2, 0, 0, 0]), None);
+        assert_eq!(Request::decode([1, 3, 1, 255, 68, 0]), None);
+    }
 
     #[test]
     fn two_board_frames_traverse_the_windows_pipe() {
@@ -260,12 +322,12 @@ mod tests {
             &mut |r| {
                 assert_eq!(serde_json::to_value(r).unwrap(), expected);
                 count += 1;
-                (count < 2).then_some(FanCommand::Automatic)
+                (count < 2).then_some(Request::default())
             },
             |id| {
                 peer = Some(std::thread::spawn(move || {
                     let mut pipe = open_peer(id, std::process::id()).unwrap();
-                    assert_eq!(reply(&mut pipe, &report), Some(FanCommand::Automatic));
+                    assert_eq!(reply(&mut pipe, &report), Some(Request::default()));
                     assert_eq!(reply(&mut pipe, &report), None);
                 }));
                 Ok(())

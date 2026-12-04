@@ -1,0 +1,428 @@
+//! Native, model-specific RGB output. Never open a keyboard input collection.
+//! Protocol references and tested devices are documented in docs/hardware-controls.md.
+use hidapi::{HidApi, HidDevice};
+use std::{io, ptr::null};
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+    },
+    System::{
+        Services::{
+            CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+            SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_STOPPED,
+        },
+        Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
+    },
+};
+
+#[derive(Clone, Copy)]
+enum Device {
+    Board,
+    Cherry,
+}
+
+impl Device {
+    fn matches_report(self, desc: &[u8]) -> bool {
+        // Windows reconstructs a short vendor descriptor for these collections.
+        // The second CHERRY collection has the same usage but only 8 payload bytes.
+        let (report, size) = match self {
+            Self::Board => (0xec, 64),
+            Self::Cherry => (4, 63),
+        };
+        let mut items = desc.iter().copied();
+        let (mut id, mut width, mut count) = (0, 0, 0);
+        let (mut input, mut output) = (false, false);
+        while let Some(tag) = items.next() {
+            // Only short items from our known, single-report vendor collections.
+            let len = match tag & 3 {
+                3 => 4,
+                n => n as usize,
+            };
+            let mut value = [0; 4];
+            for v in &mut value[..len] {
+                let Some(b) = items.next() else { return false };
+                *v = b;
+            }
+            let value = u32::from_le_bytes(value);
+            match tag & 0xfc {
+                0x84 => id = value,
+                0x74 => width = value,
+                0x94 => count = value,
+                0x80 | 0x90 => {
+                    if (id, width, count) != (report, 8, size) || value & 1 != 0 {
+                        return false;
+                    }
+                    if tag & 0xfc == 0x80 {
+                        input = true
+                    } else {
+                        output = true
+                    }
+                }
+                0xfc | 0xa4 | 0xb4 => return false,
+                _ => {}
+            }
+        }
+        input && output
+    }
+
+    fn open(self) -> io::Result<HidDevice> {
+        let target = match self {
+            Self::Board => (0x0b05, 0x19af, 0xff72, 0x00a1),
+            Self::Cherry => (0x046a, 0x01bc, 0xff1c, 0x0092),
+        };
+        let api = HidApi::new().map_err(io::Error::other)?;
+        let mut found = None;
+        for info in api
+            .device_list()
+            .filter(|d| (d.vendor_id(), d.product_id(), d.usage_page(), d.usage()) == target)
+        {
+            let dev = info.open_device(&api).map_err(io::Error::other)?;
+            let mut desc = [0; 4096];
+            let n = dev
+                .get_report_descriptor(&mut desc)
+                .map_err(io::Error::other)?;
+            if !self.matches_report(&desc[..n]) {
+                continue;
+            }
+            if found.replace(dev).is_some() {
+                return Err(io::Error::other(
+                    "发现多个相同灯控接口，请只连接一个目标设备",
+                ));
+            }
+        }
+        found.ok_or_else(|| io::Error::other("未找到匹配的灯控 HID 报告"))
+    }
+}
+
+// Keep the Windows mutex on the same thread for the lifetime of the HID handle.
+pub(crate) struct Lease(HANDLE);
+impl Lease {
+    pub(crate) fn smbus() -> io::Result<Self> {
+        Self::take(windows_sys::w!("Global\\Access_SMBUS.HTP.Method"))
+    }
+
+    fn take(name: *const u16) -> io::Result<Self> {
+        // SAFETY: callers pass a static UTF-16 NUL-terminated mutex name.
+        unsafe {
+            let h = CreateMutexW(null(), 0, name);
+            if h.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            match WaitForSingleObject(h, 200) {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(h)),
+                _ => {
+                    CloseHandle(h);
+                    Err(io::Error::other("灯控设备正被占用"))
+                }
+            }
+        }
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned and was acquired on this thread.
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// Query service state only. The application never stops or starts vendor services.
+pub fn lighting_service_active() -> io::Result<bool> {
+    // SAFETY: both handles are checked on open and closed on all return paths.
+    unsafe {
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let svc = OpenServiceW(
+            scm,
+            windows_sys::w!("LightingService"),
+            SERVICE_QUERY_STATUS,
+        );
+        let err = io::Error::last_os_error();
+        CloseServiceHandle(scm);
+        if svc.is_null() {
+            return if err.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) {
+                Ok(false)
+            } else {
+                Err(err)
+            };
+        }
+        let mut status = std::mem::zeroed();
+        let ok = QueryServiceStatus(svc, &mut status);
+        let err = io::Error::last_os_error();
+        CloseServiceHandle(svc);
+        if ok == 0 {
+            return Err(err);
+        }
+        Ok(status.dwCurrentState != SERVICE_STOPPED)
+    }
+}
+
+fn send(dev: &HidDevice, data: &[u8]) -> io::Result<()> {
+    let n = dev.write(data).map_err(io::Error::other)?;
+    // hidapi windows-native returns zero for synchronous WriteFile success.
+    if n != 0 && n != data.len() {
+        return Err(io::Error::other("HID 报告未完整发送"));
+    }
+    Ok(())
+}
+
+fn exchange<const N: usize>(dev: &HidDevice, request: [u8; N]) -> io::Result<[u8; N]> {
+    send(dev, &request)?;
+    let mut reply = [0; N];
+    let n = dev
+        .read_timeout(&mut reply, 650)
+        .map_err(io::Error::other)?;
+    if n != N || reply[0] != request[0] {
+        return Err(io::Error::other(format!(
+            "HID 回复超时或长度不符 ({n}/{N})"
+        )));
+    }
+    Ok(reply)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum KeyboardMode {
+    Static,
+    Breathing,
+    Spectrum,
+    Wave,
+    Off,
+}
+
+fn cherry_packet(mode: KeyboardMode, rgb: u32, brightness: u8, speed: u8) -> [u8; 64] {
+    let mut p = [0u8; 64];
+    let level = ((brightness.min(100) as u16 * 4).div_ceil(100)) as u8;
+    let rate = 4 - (speed.min(100) as u16 * 4 / 100) as u8;
+    let pattern = match mode {
+        KeyboardMode::Static | KeyboardMode::Off => 3,
+        KeyboardMode::Breathing => 2,
+        KeyboardMode::Spectrum => 1,
+        KeyboardMode::Wave => 0,
+    };
+    let level = if matches!(mode, KeyboardMode::Off) {
+        0
+    } else {
+        level
+    };
+    let [_, r, g, b] = rgb.to_be_bytes();
+    p[0] = 4;
+    p[3..17].copy_from_slice(&[6, 9, 0, 0, 0x55, 0, pattern, level, rate, 0, 0, r, g, b]);
+    let sum: u16 = p[3..].iter().map(|&v| v as u16).sum();
+    p[1..3].copy_from_slice(&sum.to_le_bytes());
+    p
+}
+
+/// One native effect request per explicit apply. Never stream or write key mappings.
+pub fn set_keyboard(mode: KeyboardMode, rgb: u32, brightness: u8, speed: u8) -> io::Result<()> {
+    let _lease = Lease::take(windows_sys::w!("Local\\MyDeviceCenter-Cherry-01BC"))?;
+    let dev = Device::Cherry.open()?;
+    let reply = exchange(&dev, cherry_packet(mode, rgb, brightness, speed))?;
+    if reply[3] != 6 {
+        return Err(io::Error::other(format!(
+            "CHERRY 回复与灯效命令不匹配 ({:02X?})",
+            &reply[..9]
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zone {
+    Fixed,
+    Strip(u8),
+}
+
+#[derive(Debug)]
+pub struct Layout {
+    pub firmware: String,
+    pub fixed_leds: u8,
+    pub rgb_headers: u8,
+    pub strips: u8,
+}
+impl Layout {
+    fn decode(fw: [u8; 65], cfg: [u8; 65]) -> io::Result<Self> {
+        if fw[..2] != [0xec, 2] || cfg[..2] != [0xec, 0x30] {
+            return Err(io::Error::other("主板固件或分区回复不匹配"));
+        }
+        let bytes = &fw[2..18];
+        let end = bytes.iter().position(|&x| x == 0).unwrap_or(bytes.len());
+        if end == 0
+            || !bytes[..end]
+                .iter()
+                .all(|b| b.is_ascii_graphic() || *b == b' ')
+        {
+            return Err(io::Error::other("无法识别主板灯控固件"));
+        }
+        let data = &cfg[4..64];
+        let fixed_leds = data[0x1b];
+        let strips = data[2];
+        if strips > 4 || fixed_leds > 20 || fixed_leds + strips == 0 {
+            return Err(io::Error::other("主板灯光分区数量异常"));
+        }
+        Ok(Self {
+            firmware: String::from_utf8_lossy(&bytes[..end]).into_owned(),
+            fixed_leds,
+            rgb_headers: if data[0x1d] <= fixed_leds {
+                data[0x1d]
+            } else {
+                0
+            },
+            strips,
+        })
+    }
+
+    fn channels(&self, zone: Zone) -> io::Result<(u8, u8)> {
+        let reverse = self.firmware.starts_with("AULA3-AR32");
+        match zone {
+            Zone::Fixed if self.fixed_leds > 0 => Ok((if reverse { self.strips } else { 0 }, 4)),
+            Zone::Strip(i) if i < self.strips => {
+                Ok((i + u8::from(!reverse && self.fixed_leds > 0), i))
+            }
+            _ => Err(io::Error::other("固件未报告该灯光分区")),
+        }
+    }
+}
+
+pub struct Board {
+    dev: HidDevice,
+    layout: Layout,
+    direct: u8,
+    _lease: Lease,
+}
+
+fn request(op: u8) -> [u8; 65] {
+    let mut p = [0; 65];
+    p[..2].copy_from_slice(&[0xec, op]);
+    p
+}
+
+fn frame(channel: u8, offset: u8, colors: &[u32], last: bool) -> [u8; 65] {
+    let mut p = request(0x40);
+    p[2] = channel | if last { 0x80 } else { 0 };
+    p[3] = offset;
+    p[4] = colors.len() as u8;
+    for (dst, rgb) in p[5..].as_chunks_mut::<3>().0.iter_mut().zip(colors) {
+        dst.copy_from_slice(&rgb.to_be_bytes()[1..]);
+    }
+    p
+}
+
+pub(crate) fn available() -> io::Result<()> {
+    if lighting_service_active()? {
+        return Err(io::Error::other(
+            "LightingService 正在运行，请暂停后重试主板灯光",
+        ));
+    }
+    Ok(())
+}
+
+impl Board {
+    pub fn open() -> io::Result<Self> {
+        available()?;
+        let lease = Lease::take(windows_sys::w!("Global\\asusaurausb"))?;
+        let dev = Device::Board.open()?;
+        let fw = exchange(&dev, request(0x82))?;
+        let cfg = exchange(&dev, request(0xb0))?;
+        let layout = Layout::decode(fw, cfg)?;
+        Ok(Self {
+            dev,
+            layout,
+            direct: 0,
+            _lease: lease,
+        })
+    }
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// Change the selected live zone only. No profile commit or shutdown writes.
+    pub fn show(&mut self, zone: Zone, colors: &[u32]) -> io::Result<()> {
+        let (mode_channel, direct_channel) = self.layout.channels(zone)?;
+        if colors.is_empty()
+            || colors.len() > 120
+            || (zone == Zone::Fixed && colors.len() != self.layout.fixed_leds as usize)
+        {
+            return Err(io::Error::other("灯珠数量与当前分区不匹配"));
+        }
+        available()?;
+        if self.direct & (1 << direct_channel) == 0 {
+            let mut p = request(0x35);
+            p[2] = mode_channel;
+            p[5] = 0xff;
+            send(&self.dev, &p)?;
+            self.direct |= 1 << direct_channel;
+        }
+        for (idx, chunk) in colors.chunks(20).enumerate() {
+            let offset = idx * 20;
+            send(
+                &self.dev,
+                &frame(
+                    direct_channel,
+                    offset as u8,
+                    chunk,
+                    offset + chunk.len() == colors.len(),
+                ),
+            )?;
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn same_usage_does_not_select_the_small_cherry_collection() {
+        let desc = |id, count| {
+            [
+                0x85, id, 0x75, 8, 0x95, count, 0x81, 0, 0x95, count, 0x91, 0, 0xc0,
+            ]
+        };
+        assert!(Device::Cherry.matches_report(&desc(4, 63)));
+        assert!(!Device::Cherry.matches_report(&desc(5, 8)));
+        assert!(!Device::Cherry.matches_report(&desc(4, 8)));
+        assert!(!Device::Cherry.matches_report(&desc(4, 63)[..11]));
+        assert!(Device::Board.matches_report(&desc(0xec, 64)));
+        assert!(!Device::Board.matches_report(&desc(4, 63)));
+    }
+    #[test]
+    fn static_cyan_has_one_valid_parameter_packet() {
+        let p = cherry_packet(KeyboardMode::Static, 0x00d8ff, 25, 50);
+        assert_eq!(p[0], 4);
+        assert_eq!(
+            &p[3..17],
+            &[6, 9, 0, 0, 0x55, 0, 3, 1, 2, 0, 0, 0, 0xd8, 0xff]
+        );
+        assert_eq!(u16::from_le_bytes([p[1], p[2]]), 0x241);
+        assert!(p[17..].iter().all(|&v| v == 0));
+        assert_eq!(cherry_packet(KeyboardMode::Off, 0xffffff, 100, 50)[10], 0);
+    }
+    #[test]
+    fn ar32_0309_has_no_separate_onboard_zone() {
+        let mut fw = request(2);
+        fw[2..17].copy_from_slice(b"AULA3-AR32-0309");
+        let mut cfg = request(0x30);
+        cfg[6] = 3;
+        let l = Layout::decode(fw, cfg).unwrap();
+        assert!(l.channels(Zone::Fixed).is_err());
+        for i in 0..3 {
+            assert_eq!(l.channels(Zone::Strip(i)).unwrap(), (i, i))
+        }
+        assert!(l.channels(Zone::Strip(3)).is_err());
+        cfg[6] = 0xff;
+        assert!(Layout::decode(fw, cfg).is_err());
+        assert!(Layout::decode(fw, request(0xb0)).is_err());
+    }
+    #[test]
+    fn direct_frames_latch_only_the_last_chunk() {
+        let a = frame(2, 0, &[0x401800; 20], false);
+        let b = frame(2, 20, &[0x112233], true);
+        assert_eq!(&a[..5], &[0xec, 0x40, 2, 0, 20]);
+        assert_eq!(&a[62..], &[0x40, 0x18, 0]);
+        assert_eq!(&b[..8], &[0xec, 0x40, 0x82, 20, 1, 0x11, 0x22, 0x33]);
+        assert!(b[8..].iter().all(|&v| v == 0));
+    }
+}

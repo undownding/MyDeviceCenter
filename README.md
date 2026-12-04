@@ -13,7 +13,7 @@ cd MyDeviceCenter
 .\target\release\mdc-desktop.exe
 ```
 
-GPUI 的 Release 着色器编译需要 Windows SDK 的 `fxc.exe`。自动查找失败时，将环境变量 `GPUI_FXC_PATH` 指向该文件。去掉 `-Release` 可构建调试版。
+GPUI 的 Release 着色器编译需要 Windows SDK 的 `fxc.exe`。自动查找失败时，将环境变量 `GPUI_FXC_PATH` 指向该文件。去掉 `-Release` 可构建调试版。准备好主板组件后，运行 `.\scripts\package-desktop.ps1` 可以从默认输出目录打包并核对便携包。
 
 ## 试用与诊断
 
@@ -21,7 +21,7 @@ GPUI 的 Release 着色器编译需要 Windows SDK 的 `fxc.exe`。自动查找�
 | --- | --- |
 | 控制面板 | 每秒采集 CPU、内存、磁盘和 NVIDIA 显卡数据。不可用的读数显示为 `—` |
 | 风扇调节 | 七个通道、四种预设、八点曲线和固定占空比。满足条件后可应用至单个风扇 |
-| 灯效与 CHERRY | 设备同步、六种灯效、HSV 色环与 RGB / HEX 输入。可向 Aura SDK 支持的设备应用灯效，CHERRY 逐键配色仅预览 |
+| 灯效与 CHERRY | USB HID 直连主板 ARGB 与 CHERRY MX 1.1 TKL。内存恒亮调色为实验功能。逐键配色仅预览 |
 | 监控与权限 | 单独控制本次主板监控和下次启动授权，查看 NVML、PawnIO、HID 与诊断信息 |
 
 ### 启动时自动请求 UAC
@@ -37,6 +37,14 @@ GPUI 的 Release 着色器编译需要 Windows SDK 的 `fxc.exe`。自动查找�
 ```
 
 下次启动时，应用为主板采集进程请求一次 UAC。取消后基础监控继续运行，可在首页点 **重新连接**。如果只需本次连接，直接点 **启用主板监控**。自动连接不会应用风扇或灯效设置。详见[权限、硬件调节与验证](docs/hardware-controls.md)。
+
+### 灯效同步
+
+选择 **灯效同步 → 同步设备**，勾选主板 ARGB 或 CHERRY 键盘。进入 **同步灯效** 设置颜色、亮度和接针，再点 **应用到设备**。应用无需安装 Aura SDK 或运行 OpenRGB。若本机已有 LightingService 正在运行，请先暂停它再控制主板。应用不会替你停服务。键盘可以独立使用。
+
+TX GAMING B860M WIFI 的实测固件提供三个 ARGB 接针，没有单独的板载固定灯区。每路默认发送 20 颗灯珠，可按实际长度调整。默认预览为恒亮橙色 `#FF4400`，启动时不会自动改写设备。
+
+**内存 RGB 为实验功能**，默认不勾选。选中后可应用恒亮或关闭，复用主板进程的 UAC 授权。仅针对两条 XPG `AX5U6400C3232G-DBROG` 和支持的 ENE 控制器。最近一次实机设置返回失败，仍需确认具体控制器。已有主板 ZIP 的开发环境执行 `.\scripts\prepare-smbus.ps1` 可提取签名模块。详见[原生灯光与实测范围](docs/hardware-controls.md#原生灯光与实测范围)。
 
 ### 命令行诊断
 
