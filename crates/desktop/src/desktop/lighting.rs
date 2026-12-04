@@ -262,7 +262,7 @@ impl Desktop {
             if self.data.lighting_busy() {
                 "服务占用"
             } else {
-                "实验性 · 需服务"
+                "需服务"
             },
         ];
         for i in 0..DEVICES.len() {
@@ -530,15 +530,6 @@ impl Desktop {
             ));
         }
         let running = self.data.lighting_running;
-        if !running
-            && !painting
-            && e.streams_color()
-            && (self.page == Page::Keyboard || self.lights.sync[1])
-        {
-            panel = panel.child(div().text_size(px(12.)).text_color(rgb(0xffc48a)).child(
-                "此灯效会持续向 CHERRY 发送颜色。键盘可能自动保存设置，频繁写入有磨损风险。",
-            ));
-        }
         if self.page != Page::Keyboard {
             let targets = Targets {
                 keyboard: self.lights.sync[1],
@@ -813,12 +804,6 @@ impl Desktop {
                         }))
                         .child(btn("清空", cx, |s| s.lights.paint(&[]))),
                 )
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(rgb(0xffc48a))
-                        .child("应用会覆盖键盘的自定义配色，未上色的按键将熄灭。"),
-                )
                 .when(!self.data.lighting_note.is_empty(), |d| {
                     d.child(
                         div()
@@ -835,7 +820,7 @@ impl Desktop {
             } else if l.sync[1] {
                 "跟随同步灯效，编辑后切换为独立预览。"
             } else {
-                "独立配色。应用后键盘可能保留当前灯效。"
+                "独立配色"
             };
             left = left.child(self.modes(e, cx)).child(
                 div()
