@@ -18,6 +18,7 @@ use telemetry::Telemetry;
 use widgets::*;
 
 const TITLEBAR_HEIGHT: f32 = 38.;
+const PAGE_PADDING_Y: f32 = 24.;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
@@ -215,7 +216,7 @@ impl Render for Desktop {
         let w = f32::from(viewport.width) - self.rail_width() - 2. * inset;
         let h = f32::from(viewport.height) - TITLEBAR_HEIGHT;
         let page = match self.page {
-            Page::Home => self.home(w, h, cx),
+            Page::Home => self.home(w, h - 2. * PAGE_PADDING_Y, cx),
             Page::Fan => self.fans(w, h, cx),
             Page::Sync => self.sync(w, cx),
             Page::Effects => self.effects(w, window, cx),
@@ -228,7 +229,13 @@ impl Render for Desktop {
             .min_w_0()
             .h_full()
             .overflow_y_scroll()
-            .child(col().w_full().px(px(inset)).py(px(24.)).child(page));
+            .child(
+                col()
+                    .w_full()
+                    .px(px(inset))
+                    .py(px(PAGE_PADDING_Y))
+                    .child(page),
+            );
         let mut root = col()
             .size_full()
             .relative()

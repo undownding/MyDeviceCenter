@@ -272,7 +272,7 @@ impl Desktop {
             buttons = buttons.child(
                 tap(("mode", i), cx, move |s| s.fan.mode = i)
                     .flex_1()
-                    .h(px(if home { 96. } else { 44. }))
+                    .h(px(if home { home::PREVIEW_HEIGHT } else { 44. }))
                     .justify_center()
                     .when(home, |button| button.flex_col())
                     .gap(px(8.))

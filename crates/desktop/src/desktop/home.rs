@@ -6,6 +6,46 @@ use mdc_core::{
 
 pub struct Metric(String, String, Option<f32>);
 
+pub(super) const PREVIEW_HEIGHT: f32 = 96.;
+const PREVIEW_GAP: f32 = 12.;
+const BAR_GAP: f32 = 3.;
+const BAR_HEIGHT: f32 = 4.;
+
+struct HomeLayout {
+    compact: bool,
+    gap: f32,
+    monitor_gap: f32,
+    item_gap: f32,
+    upper_height: f32,
+    lower_height: f32,
+}
+
+impl HomeLayout {
+    fn new(w: f32, h: f32) -> Self {
+        let compact = w < 1000. || h < 732.;
+        let gap = if compact { 20. } else { 28. };
+        let monitor_gap = if compact { 15. } else { 21. };
+        let item_gap = if compact { 6. } else { 8. };
+        // The top two lists each start with two bars. Share the remaining
+        // space in whole rows, giving an odd row to the upper lists.
+        let previews = 32. + PREVIEW_GAP + PREVIEW_HEIGHT;
+        let headings = 24. + 2. * (monitor_gap + 28.);
+        let bars = 2. * (BAR_GAP + BAR_HEIGHT);
+        let available = h - 32. - 2. * gap - previews - headings - bars;
+        let pitch = 20. + item_gap;
+        let rows = (available / pitch).floor().clamp(8., 20.);
+        let lower = (rows / 2.).floor();
+        Self {
+            compact,
+            gap,
+            monitor_gap,
+            item_gap,
+            upper_height: (rows - lower) * pitch - item_gap + bars,
+            lower_height: lower * pitch - item_gap,
+        }
+    }
+}
+
 fn reading(n: Option<f32>, unit: &str) -> String {
     let Some(v) = n.filter(|n| n.is_finite()) else {
         return "—".into();
@@ -27,8 +67,11 @@ fn plain(name: impl Into<String>, n: Option<f32>, unit: &str) -> Metric {
 }
 
 fn bar(name: &str, n: Option<f32>, unit: &str, max: f32) -> Metric {
-    let fraction = n.filter(|v| v.is_finite()).map(|v| (v / max).clamp(0., 1.));
-    Metric(name.into(), reading(n, unit), fraction)
+    // Keep the track in the layout even before the first valid reading.
+    let fraction = n
+        .filter(|v| v.is_finite())
+        .map_or(0., |v| (v / max).clamp(0., 1.));
+    Metric(name.into(), reading(n, unit), Some(fraction))
 }
 
 fn percent(used: u64, total: u64) -> Option<f32> {
@@ -241,10 +284,12 @@ fn metrics(
 fn group(
     name: &'static str,
     items: Vec<Metric>,
-    compact: bool,
+    layout: &HomeLayout,
+    height: f32,
     scroll: &gpui::ScrollHandle,
 ) -> Div {
-    let gap = if compact { 6. } else { 8. };
+    let compact = layout.compact;
+    let gap = layout.item_gap;
     let panel = col().flex_1().min_w_0().gap(px(gap)).child(
         row()
             .justify_between()
@@ -256,13 +301,13 @@ fn group(
     let mut list = col()
         .id(name)
         .w_full()
-        .max_h(px(if compact { 202. } else { 224. }))
+        .h(px(height))
         .gap(px(gap))
         .overflow_y_scroll()
         .track_scroll(scroll);
     for Metric(name, val, fraction) in items {
         let size = if compact { 13. } else { 14. };
-        let mut item = col().flex_none().gap(px(3.)).child(
+        let mut item = col().flex_none().gap(px(BAR_GAP)).child(
             row()
                 .justify_between()
                 .gap(px(6.))
@@ -270,7 +315,7 @@ fn group(
                 .child(label(val, size, TEXT).flex_none()),
         );
         if let Some(f) = fraction {
-            item = item.child(div().h(px(4.)).bg(rgb(LINE)).when(f > 0., |d| {
+            item = item.child(div().h(px(BAR_HEIGHT)).bg(rgb(LINE)).when(f > 0., |d| {
                 d.child(div().h_full().w(relative(f)).bg(gradient(0x554bff, RED)))
             }));
         }
@@ -303,18 +348,27 @@ impl Desktop {
 
     pub fn home(&self, w: f32, h: f32, cx: &mut Context<Self>) -> Div {
         let d = &self.data;
-        let compact = w < 1000. || h < 780.;
-        let board_w = (w * 0.365).min(560.);
+        let layout = HomeLayout::new(w, h);
+        let compact = layout.compact;
+        let gap = layout.gap;
+        let stacked = w < 750.;
+        let board_w = if stacked {
+            (w - gap) / 2.
+        } else {
+            (w * 0.365).min(560.)
+        };
         let small = w < 920.;
-        let gap = if compact { 20. } else { 28. };
-        let size = (h * 0.38).min(board_w - 6.).clamp(195., 400.);
+        let size = (h * 0.4).min(board_w - 6.).clamp(195., 400.);
         let cpu = d.sample.as_ref().map_or("正在读取 CPU", |s| &s.cpu_model);
-        let memory = d.sample.as_ref().map_or(String::new(), |s| {
-            format!(
-                "{:.1} GiB 系统内存",
-                s.memory.total_bytes as f64 / 1073741824.
-            )
-        });
+        let memory = d.sample.as_ref().map_or_else(
+            || "正在读取内存".to_owned(),
+            |s| {
+                format!(
+                    "{:.1} GiB 系统内存",
+                    s.memory.total_bytes as f64 / 1073741824.
+                )
+            },
+        );
         let bios = d
             .system()
             .and_then(|s| s.bios.as_ref())
@@ -325,19 +379,31 @@ impl Desktop {
             .w(px(board_w))
             .flex_none()
             .gap(px(6.))
-            .child(self.board_art(size))
-            .child(bold(
-                d.board_name().to_owned(),
-                if compact { 16. } else { 18. },
-            ))
-            .child(label(cpu.to_owned(), 14., MUTED))
-            .child(label(format!("{memory}{bios}"), 13., MUTED));
+            .child(
+                row()
+                    .size(px(size))
+                    .justify_center()
+                    .child(self.board_art(size)),
+            )
+            .child(
+                bold(d.board_name().to_owned(), if compact { 16. } else { 18. })
+                    .max_w_full()
+                    .truncate(),
+            )
+            .child(label(cpu.to_owned(), 14., MUTED).max_w_full().truncate())
+            .child(
+                label(format!("{memory}{bios}"), 13., MUTED)
+                    .max_w_full()
+                    .truncate(),
+            );
         let [freq, temp, usage, fan, volts] = d.metrics();
-        let scroll = &self.monitor_scroll;
+        let group_at = |index: usize, name, items, height| {
+            group(name, items, &layout, height, &self.monitor_scroll[index])
+        };
         let monitor = col()
             .flex_1()
             .min_w_0()
-            .gap(px(if compact { 15. } else { 21. }))
+            .gap(px(layout.monitor_gap))
             .child(
                 row()
                     .justify_between()
@@ -366,20 +432,20 @@ impl Desktop {
                 row()
                     .items_start()
                     .gap(px(gap))
-                    .child(group("频率", freq, compact, &scroll[0]))
-                    .child(group("温度", temp, compact, &scroll[1])),
+                    .child(group_at(0, "频率", freq, layout.upper_height))
+                    .child(group_at(1, "温度", temp, layout.upper_height)),
             )
             .child(
                 row()
                     .items_start()
                     .gap(px(gap))
-                    .child(group("使用率", usage, compact, &scroll[2]))
-                    .child(group("风扇", fan, compact, &scroll[3]))
-                    .child(group("电压", volts, compact, &scroll[4])),
+                    .child(group_at(2, "使用率", usage, layout.lower_height))
+                    .child(group_at(3, "风扇", fan, layout.lower_height))
+                    .child(group_at(4, "电压", volts, layout.lower_height)),
             );
         let external = col()
             .w(px(board_w))
-            .gap(px(12.))
+            .gap(px(PREVIEW_GAP))
             .flex_none()
             .child(row().justify_between().child(heading("外设")).child(link(
                 "同步设备",
@@ -391,7 +457,7 @@ impl Desktop {
                     .border_1()
                     .border_color(rgb(LINE))
                     .bg(rgb(0x18181a))
-                    .h(px(96.))
+                    .h(px(PREVIEW_HEIGHT))
                     .justify_around()
                     .px(px(8.))
                     .child(self.mini_keyboard(if small { 79. } else { 134. }))
@@ -417,7 +483,7 @@ impl Desktop {
             );
         let modes = col()
             .flex_1()
-            .gap(px(12.))
+            .gap(px(PREVIEW_GAP))
             .child(
                 row()
                     .justify_between()
@@ -431,11 +497,11 @@ impl Desktop {
                 .child(page_title("控制面板"))
                 .child(self.board_controls(cx, true)),
         );
-        if w < 850. {
+        if stacked {
             page = page
                 .child(monitor)
                 .child(modes)
-                .child(row().justify_around().child(board).child(external));
+                .child(row().gap(px(gap)).child(board).child(external));
         } else {
             page = page
                 .child(row().gap(px(gap)).child(board).child(monitor))
@@ -443,7 +509,6 @@ impl Desktop {
                     row()
                         .items_start()
                         .gap(px(gap))
-                        .mt(px((h - 800.).clamp(0., 55.)))
                         .child(external)
                         .child(modes),
                 );
@@ -455,6 +520,44 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_fits_above_previews_in_whole_rows() {
+        for (width, height, upper, lower) in [
+            (980., 640., 4., 4.),
+            (1280., 720., 6., 5.),
+            (1440., 900., 8., 8.),
+        ] {
+            let h = height - TITLEBAR_HEIGHT - 2. * PAGE_PADDING_Y;
+            let layout =
+                HomeLayout::new(width - 176. - 2. * if width < 1200. { 24. } else { 32. }, h);
+            let list = |rows: f32| rows * 20. + (rows - 1.) * layout.item_gap;
+            assert_eq!(
+                layout.upper_height,
+                list(upper) + 2. * (BAR_GAP + BAR_HEIGHT)
+            );
+            assert_eq!(layout.lower_height, list(lower));
+            let monitor = 24.
+                + 2. * (layout.monitor_gap + 28. + layout.item_gap)
+                + layout.upper_height
+                + layout.lower_height;
+            let previews = 32. + PREVIEW_GAP + PREVIEW_HEIGHT;
+            assert!(32. + 2. * layout.gap + monitor + previews <= h);
+        }
+    }
+
+    #[test]
+    fn unloaded_cpu_readings_keep_their_bar_space() {
+        let [freq, temp, ..] = metrics(None, None, None);
+        for group in [freq, temp] {
+            for item in &group[..2] {
+                assert_eq!(item.1, "—");
+                assert_eq!(item.2, Some(0.));
+            }
+            assert!(group[2..].iter().all(|item| item.2.is_none()));
+        }
+    }
+
     #[test]
     fn missing_is_not_zero() {
         assert_eq!(reading(None, "RPM"), "—");
