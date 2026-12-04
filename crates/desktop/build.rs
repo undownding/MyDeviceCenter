@@ -3,6 +3,7 @@ fn main() {
     {
         println!("cargo:rerun-if-changed=desktop.manifest");
         println!("cargo:rerun-if-changed=desktop.rc");
+        println!("cargo:rerun-if-changed=desktop.ico");
         // Recent MinGW GCC injects default-manifest.o unconditionally. Use its
         // normal search path to supply our manifest instead of linking two.
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
@@ -19,7 +20,7 @@ fn main() {
                 .arg(out.join("default-manifest.o"))
                 .status()
                 .expect("windres is required by MinGW");
-            assert!(result.success(), "Compiling desktop manifest failed");
+            assert!(result.success(), "Compiling desktop resources failed");
             println!("cargo:rustc-link-arg=-B{}/", out.display());
             return;
         }

@@ -20,6 +20,8 @@ use std::time::Instant;
 use telemetry::Telemetry;
 use widgets::*;
 
+const TITLEBAR_HEIGHT: f32 = 38.;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
     #[default]
@@ -75,51 +77,21 @@ impl Desktop {
 
     fn titlebar(&self, window: &Window) -> Div {
         use WindowControlArea::*;
-        let status = if let Some(s) = &self.data.sample {
-            let gpu = s
-                .nvidia_gpu_0
-                .as_ref()
-                .ok()
-                .and_then(|gpu| gpu.usage_percent)
-                .map_or("—".into(), |n| format!("{n}%"));
-            format!(
-                "CPU  {:.0}%       GPU  {gpu}       内存  {:.0}%",
-                s.cpu_usage_percent,
-                100.0 * s.memory.used_bytes as f64 / s.memory.total_bytes.max(1) as f64
-            )
-        } else if self.data.error.is_some() {
-            "采集失败".into()
-        } else {
-            "正在读取硬件".into()
-        };
         let mut bar = row()
-            .h(px(42.))
+            .h(px(TITLEBAR_HEIGHT))
             .flex_none()
-            .bg(rgb(0x19191b))
+            .bg(rgb(0x19191a))
             .border_b_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(0x222224))
             .child(
                 row()
                     .flex_1()
                     .h_full()
-                    .px(px(17.))
-                    .gap(px(11.))
+                    .px(px(14.))
+                    .gap(px(10.))
                     .window_control_area(Drag)
                     .child(icon("brand", 24., RED))
-                    .child(bold("MyDeviceCenter", 15.))
-                    .child(div().flex_1())
-                    .child(label(status, 12., MUTED))
-                    .child(div().mx(px(6.)).w(px(1.)).h(px(13.)).bg(rgb(0x45454a)))
-                    .child(div().size(px(6.)).rounded_full().bg(rgb(
-                        if self.data.sample.is_some() {
-                            CYAN
-                        } else {
-                            RED
-                        },
-                    )))
-                    .child(label(self.data.time.clone(), 12., TEXT))
-                    .child(label(self.data.status(), 12., MUTED))
-                    .child(div().w(px(8.))),
+                    .child(label("MyDeviceCenter", 14., TEXT).font_weight(FontWeight::SEMIBOLD)),
             );
         for (id, area) in [
             ("min", Min),
@@ -136,12 +108,12 @@ impl Desktop {
             bar = bar.child(
                 row()
                     .id(id)
-                    .w(px(47.))
+                    .w(px(44.))
                     .h_full()
                     .justify_center()
                     .window_control_area(area)
                     .hover(move |s| s.bg(rgb(if id == "close" { 0xd62437 } else { 0x353539 })))
-                    .child(icon(id, 17., TEXT)),
+                    .child(icon(id, 15., TEXT)),
             );
         }
         bar
@@ -244,7 +216,7 @@ impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
         let w = f32::from(viewport.width) - self.rail_width() - 72.;
-        let h = f32::from(viewport.height) - 42.;
+        let h = f32::from(viewport.height) - TITLEBAR_HEIGHT;
         let page = match self.page {
             Page::Home => self.home(w, h, cx),
             Page::Fan => self.fans(w, h, cx),
@@ -304,7 +276,7 @@ impl Render for Desktop {
                 div()
                     .absolute()
                     .inset_0()
-                    .top(px(42.))
+                    .top(px(TITLEBAR_HEIGHT))
                     .occlude()
                     .bg(rgba(0x000000aa))
                     .flex()

@@ -1,6 +1,6 @@
 # MyDeviceCenter 原生桌面
 
-Windows 桌面入口是 `mdc-desktop`。GPUI 0.2.2 负责绘制整个窗口，包含顶部标题与状态栏、导航、页面和弹层。本文记录迁移决策、运行方式和验收标准，末尾的检查表供每次发布时执行。
+Windows 桌面入口是 `mdc-desktop`。GPUI 0.2.2 负责绘制整个窗口，包含顶部标题栏、导航、页面和弹层。本文记录迁移决策、运行方式和验收标准，末尾的检查表供每次发布时执行。
 
 ## 构建与运行
 
@@ -26,7 +26,7 @@ Windows 桌面入口是 `mdc-desktop`。GPUI 0.2.2 负责绘制整个窗口，�
 
 旧版由 GPUI 创建外层窗口，Wry 在子窗口中承载 WebView2。GPUI 的顶层合成画面曾遮住子窗口，导致页面能收到数据，用户看到的却是黑屏。原生版移除这层嵌套，桌面进程内的交互、布局和绘制统一由 Rust 与 GPUI 处理。旧版为此设置的 `GPUI_DISABLE_DIRECT_COMPOSITION` 不再是启动条件。
 
-- **顶部单行栏** 使用 `TitlebarOptions.appears_transparent` 为自绘标题栏留出空间。产品标识、CPU / GPU / 内存使用率、采集时间、监控状态和窗口按钮共用一行。通过 `WindowControlArea` 区分拖动区与最小化、最大化或还原、关闭区域，避免拖动窗口时触发按钮。
+- **顶部单行栏** 使用 `TitlebarOptions.appears_transparent` 为自绘标题栏留出空间。标题栏高 38 像素，产品标识、14 像素标题和窗口按钮共用一行。通过 `WindowControlArea` 区分拖动区与最小化、最大化或还原、关闭区域，避免拖动窗口时触发按钮。
 - **页面与弹层** 由 GPUI 元素绘制。导航、风扇模式、灯效、颜色和键盘预览等交互使用 Rust 内存状态。设计稿中的 HTML、CSS 和 JavaScript 保留在 `design/` 作视觉对照，桌面端无需加载这些文件。
 - **资源** 通过 GPUI 资源接口提供图标。主板图作为可选文件读取，缺失时依然能够进入控制面板。
 
