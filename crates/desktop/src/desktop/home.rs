@@ -92,6 +92,19 @@ fn gpu_path(c: &Channel) -> Option<&str> {
         .flatten()
 }
 
+// LHM can interleave P-cores and E-cores. Stable sorting keeps non-core
+// readings in their original order ahead of the numbered cores.
+fn core_sort_key(item: &Metric) -> Option<(u8, u32)> {
+    let (kind, number) = item.0.split_once(" #")?;
+    let group = match kind {
+        "P-Core" => 0,
+        "E-Core" => 1,
+        "CPU Core" => 2,
+        _ => return None,
+    };
+    Some((group, number.parse().ok()?))
+}
+
 fn metrics(
     sample: Option<&Snapshot>,
     sensors: Option<&Sensors>,
@@ -162,6 +175,7 @@ fn metrics(
         .filter(|c| c.unit == "V")
         .map(|c| plain(&c.name, Some(c.value), "V"))
         .collect();
+    volts.sort_by_key(core_sort_key);
     if fans.is_empty() {
         fans.push(plain("主板风扇", None, "RPM"));
     }
@@ -252,7 +266,9 @@ fn metrics(
         system.and_then(|s| s.memory_mt_s).map(|v| v as f32),
         "MT/s",
     ));
+    let clock_start = freq.len();
     freq.extend(clocks().map(|c| plain(&c.name, Some(c.value), "MHz")));
+    freq[clock_start..].sort_by_key(core_sort_key);
     temp.extend(
         board()
             .filter(|c| c.unit == "C" && !core.is_some_and(|cpu| cpu.id == c.id))
@@ -612,6 +628,50 @@ mod tests {
             ]
         );
         assert_eq!(sensors.controls, [0, 1]);
+    }
+
+    #[test]
+    fn monitor_orders_cores_by_type_and_number_across_readings() {
+        let mut sensors: Sensors = serde_json::from_value(serde_json::json!({
+            "elevated": true, "motherboard": "ASUS", "channels": []
+        }))
+        .unwrap();
+        for (i, name) in [
+            "P-Core #6",
+            "E-Core #10",
+            "E-Core #9",
+            "P-Core #7",
+            "P-Core #2",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (unit, value) in [("MHz", 4000. + i as f32), ("V", 1. + i as f32 / 100.)] {
+                sensors.channels.push(Channel {
+                    id: format!("/intelcpu/0/{unit}/{i}"),
+                    chip: String::new(),
+                    name: name.into(),
+                    unit: unit.into(),
+                    value,
+                });
+            }
+        }
+        let [freq, _, _, _, volts] = metrics(None, Some(&sensors), None);
+        let expected = [
+            "P-Core #2",
+            "P-Core #6",
+            "P-Core #7",
+            "E-Core #9",
+            "E-Core #10",
+        ];
+        for rows in [&freq[freq.len() - expected.len()..], &volts[..]] {
+            assert_eq!(
+                rows.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+        }
+        assert_eq!(freq.last().unwrap().1, "4001 MHz");
+        assert_eq!(volts.last().unwrap().1, "1.010 V");
     }
 
     #[test]
