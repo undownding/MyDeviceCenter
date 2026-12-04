@@ -148,8 +148,14 @@ fn metrics(
         sample.map(|s| s.cpu_usage_percent),
         "%",
     )];
+    let headers = sensors.and_then(|s| mdc_core::board::fan_headers(&s.motherboard));
     let mut fans: Vec<_> = board()
         .filter(|c| c.unit == "RPM")
+        .filter(|c| {
+            headers
+                .zip(c.fan_index())
+                .is_none_or(|(h, i)| h[i].is_some())
+        })
         .map(|c| plain(&c.name, Some(c.value), "RPM"))
         .collect();
     let mut volts: Vec<_> = board()
@@ -566,6 +572,41 @@ mod tests {
         assert_eq!(reading(Some(36.5), "%"), "37 %");
         assert_eq!(reading(Some(39.54), "°C"), "39.54 °C");
         assert_eq!(percent(0, 0), None);
+    }
+
+    #[test]
+    fn legacy_service_fans_keep_their_rpm_under_the_header_name() {
+        let mut sensors: Sensors = serde_json::from_value(serde_json::json!({
+            "elevated": true, "motherboard": "ASUS TX GAMING B860M WIFI",
+            "channels": [
+                {"chip":"Nuvoton NCT6701D","id":"/lpc/nct6701d/0/fan/4","name":"Fan #5","unit":"RPM","value":0},
+                {"chip":"Nuvoton NCT6701D","id":"/lpc/nct6701d/0/fan/1","name":"Fan #2","unit":"RPM","value":941.42},
+                {"chip":"Nuvoton NCT6701D","id":"/lpc/nct6701d/0/fan/0","name":"Fan #1","unit":"RPM","value":753.35},
+                {"chip":"Nuvoton NCT6701D","id":"/lpc/nct6701d/0/fan/5","name":"Fan #6","unit":"RPM","value":0}
+            ],
+            "controls": [0, 1, 5]
+        })).unwrap();
+        let mut other: Sensors = serde_json::from_value(serde_json::json!({
+            "elevated": true, "motherboard": "Other board", "channels": [&sensors.channels[0]]
+        }))
+        .unwrap();
+        other.apply_fan_profile();
+        let [_, _, _, unknown, _] = metrics(None, Some(&other), None);
+        assert_eq!(unknown[0].0, "Fan #5");
+        sensors.apply_fan_profile();
+        let [_, _, _, fans, _] = metrics(None, Some(&sensors), None);
+        assert_eq!(
+            fans.iter()
+                .take(3)
+                .map(|m| (m.0.as_str(), m.1.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("CPU_FAN", "941 RPM"),
+                ("CHA_FAN1", "753 RPM"),
+                ("CPU_OPT", "0 RPM")
+            ]
+        );
+        assert_eq!(sensors.controls, [0, 1]);
     }
 
     #[test]

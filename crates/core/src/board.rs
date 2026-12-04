@@ -51,6 +51,70 @@ pub struct Channel {
     pub value: f32,
 }
 
+// Indexed by LHM's NCT6701D channel, not by Fan Xpert's display order.
+// The firmware has six tachometers and only five independent controls.
+// See docs/asus-fan-mapping.md for the SIO bank correspondence.
+pub type FanHeaders = [Option<&'static str>; 7];
+const TX_HEADERS: FanHeaders = [
+    Some("CHA_FAN1"),
+    Some("CPU_FAN"),
+    Some("CHA_FAN2"),
+    Some("CHA_FAN3"),
+    None,
+    Some("CPU_OPT"),
+    Some("AIO_PUMP"),
+];
+const TX_CONTROLS: [u8; 5] = [0, 1, 2, 3, 6];
+
+/// None for the layout means an unknown board. None inside it means the
+/// firmware lists no header for that channel.
+pub fn fan_headers(board: &str) -> Option<&'static FanHeaders> {
+    let board = board.trim();
+    (board.eq_ignore_ascii_case("ASUS TX GAMING B860M WIFI")
+        || board.eq_ignore_ascii_case("TX GAMING B860M WIFI"))
+    .then_some(&TX_HEADERS)
+}
+
+impl Channel {
+    pub fn fan_index(&self) -> Option<usize> {
+        if self.unit != "RPM" || self.chip != "Nuvoton NCT6701D" {
+            return None;
+        }
+        match self.id.strip_prefix("/lpc/nct6701d/0/fan/")?.as_bytes() {
+            [n @ b'0'..=b'6'] => Some((n - b'0') as usize),
+            _ => None,
+        }
+    }
+}
+
+impl Sensors {
+    pub fn fan(&self, index: usize) -> Option<&Channel> {
+        self.channels.iter().find(|c| c.fan_index() == Some(index))
+    }
+
+    // Also applied to reports from older installed services.
+    pub fn apply_fan_profile(&mut self) {
+        let Some(headers) = fan_headers(&self.motherboard) else {
+            return;
+        };
+        for channel in &mut self.channels {
+            if let Some(i) = channel.fan_index()
+                && let Some(name) = headers[i]
+            {
+                name.clone_into(&mut channel.name);
+            }
+        }
+        self.controls.retain(|i| TX_CONTROLS.contains(i));
+    }
+}
+
+fn parse_sensors(bytes: &[u8]) -> Result<Sensors, String> {
+    let mut sample: Sensors =
+        serde_json::from_slice(bytes).map_err(|e| format!("Invalid sensor response: {e}"))?;
+    sample.apply_fan_profile();
+    Ok(sample)
+}
+
 pub fn read(fan_type: u8) -> Report {
     Report {
         fan_type,
@@ -114,7 +178,7 @@ fn sensors() -> Result<Sensors, String> {
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
-    serde_json::from_slice(&output.stdout).map_err(|e| format!("Invalid sensor response: {e}"))
+    parse_sensors(&output.stdout)
 }
 
 /// Only one channel may be controlled in a session at a time. The helper never
@@ -129,7 +193,7 @@ impl FanCommand {
     pub fn decode(bytes: [u8; 2]) -> io::Result<Self> {
         match bytes {
             [255, 0] => Ok(Self::Automatic),
-            [i @ 0..=6, p @ 40..=100] => Ok(Self::Duty(i, p)),
+            [i, p @ 40..=100] if TX_CONTROLS.contains(&i) => Ok(Self::Duty(i, p)),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Invalid fan request",
@@ -167,7 +231,7 @@ pub fn watch(
     let mut next_sample = std::time::Instant::now();
     let mut last_policy = std::time::Instant::now();
     for line in lines {
-        report.sensors = serde_json::from_str(&line?).map_err(|e| e.to_string());
+        report.sensors = parse_sensors(line?.as_bytes());
         if last_policy.elapsed().as_secs() >= 10 {
             report.fan_policy = fan_policy(0).map_err(|e| e.to_string());
             last_policy = std::time::Instant::now();
@@ -196,6 +260,8 @@ mod tests {
 
     #[test]
     fn request_cannot_address_unknown_channels_or_unsafe_duty() {
+        assert!(FanCommand::decode([4, 100]).is_err());
+        assert!(FanCommand::decode([5, 100]).is_err());
         assert!(FanCommand::decode([7, 100]).is_err());
         assert!(FanCommand::decode([0, 39]).is_err());
         assert!(FanCommand::decode([0, 101]).is_err());
@@ -205,6 +271,66 @@ mod tests {
             FanCommand::Duty(0, 100),
         ] {
             assert_eq!(FanCommand::decode(cmd.encode()).unwrap(), cmd);
+        }
+    }
+
+    #[test]
+    fn tx_names_follow_lhm_ids_and_only_independent_controls_survive() {
+        let channels: Vec<_> = (0..7)
+            .rev()
+            .map(|i| {
+                serde_json::json!({
+                    "chip": "Nuvoton NCT6701D", "id": format!("/lpc/nct6701d/0/fan/{i}"),
+                    "name": format!("Fan #{}", i + 1), "unit": "RPM", "value": i * 100
+                })
+            })
+            .collect();
+        let raw = serde_json::json!({
+            "motherboard":"ASUS TX GAMING B860M WIFI","elevated":true,
+            "channels":channels, "controls":[0,1,2,3,4,5,6]
+        });
+        let mut sample = parse_sensors(raw.to_string().as_bytes()).unwrap();
+        assert_eq!(sample.controls, [0, 1, 2, 3, 6]);
+        sample.controls.remove(1);
+        sample.apply_fan_profile();
+        assert_eq!(sample.controls, [0, 2, 3, 6]);
+        let expected = [
+            "CHA_FAN1", "CPU_FAN", "CHA_FAN2", "CHA_FAN3", "Fan #5", "CPU_OPT", "AIO_PUMP",
+        ];
+        for (i, name) in expected.iter().enumerate() {
+            let c = sample.fan(i).unwrap();
+            assert_eq!(c.name, *name);
+            assert_eq!(c.value, (i * 100) as f32);
+            assert_eq!(
+                fan_headers("TX GAMING B860M WIFI").unwrap()[i].unwrap_or("Fan #5"),
+                *name
+            );
+        }
+        assert!(fan_headers("TX GAMING B860M WIFI II").is_none());
+    }
+
+    #[test]
+    fn fan_profile_requires_exact_model_chip_device_and_rpm() {
+        let mut sample = parse_sensors(br#"{
+            "motherboard":"ASUS TX GAMING B860M WIFI II","elevated":false,
+            "channels":[{"chip":"Nuvoton NCT6701D","id":"/lpc/nct6701d/0/fan/1","name":"Original","unit":"RPM","value":920}]
+        }"#).unwrap();
+        assert_eq!(sample.fan(1).unwrap().name, "Original");
+        sample.motherboard = "TX GAMING B860M WIFI".into();
+        for (chip, id, unit) in [
+            ("Nuvoton NCT6701D", "/gpu-nvidia/0/fan/1", "RPM"),
+            ("Nuvoton NCT6701D", "/lpc/nct6701d/1/fan/1", "RPM"),
+            ("Nuvoton NCT6701D", "/lpc/nct6701d/0/fan/10", "RPM"),
+            ("Other", "/lpc/nct6701d/0/fan/1", "RPM"),
+            ("Nuvoton NCT6701D", "/lpc/nct6701d/0/fan/1", "%"),
+        ] {
+            let c = &mut sample.channels[0];
+            c.chip = chip.into();
+            c.id = id.into();
+            c.unit = unit.into();
+            sample.apply_fan_profile();
+            assert!(sample.fan(1).is_none());
+            assert_eq!(sample.channels[0].name, "Original");
         }
     }
 

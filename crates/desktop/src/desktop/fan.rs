@@ -295,7 +295,12 @@ impl Desktop {
         }
         buttons
     }
-    pub fn fans(&self, w: f32, h: f32, cx: &mut Context<Self>) -> Div {
+    pub fn fans(&mut self, w: f32, h: f32, cx: &mut Context<Self>) -> Div {
+        let headers = self.data.fan_headers();
+        // A probe can finish after the user has selected a generic preview slot.
+        if headers.is_some_and(|h| h[self.fan.selected].is_none()) {
+            self.fan.selected = 0;
+        }
         let f = &self.fan;
         let c = f.channel();
         let temp = self.data.sensors().and_then(|s| s.cpu_package_c);
@@ -303,7 +308,7 @@ impl Desktop {
         let mut channels = col()
             .gap(px(4.))
             .flex_none()
-            .w(px(if compact { 144. } else { 176. }))
+            .w(px(if compact { 164. } else { 188. }))
             .child(
                 row()
                     .h(px(36.))
@@ -313,27 +318,37 @@ impl Desktop {
                     .child(label("RPM", 12., DIM)),
             );
         for i in 0..7 {
+            if headers.is_some_and(|h| h[i].is_none()) {
+                continue;
+            }
             let active = f.selected == i;
             channels = channels.child(
                 tap(("fan", i), cx, move |s| s.fan.selected = i)
-                    .gap(px(8.))
-                    .px(px(10.))
+                    .gap(px(if compact { 5. } else { 8. }))
+                    .px(px(if compact { 6. } else { 10. }))
                     .h(px(if compact { 34. } else { 38. }))
                     .border_l_2()
                     .border_color(transparent_black())
                     .when(active, |d| d.bg(rgb(0x302026)).border_color(rgb(RED)))
                     .child(icon("fan", 16., if active { RED } else { DIM }))
-                    .child(label(
-                        format!("风扇 {}", i + 1),
-                        14.,
-                        if active { TEXT } else { MUTED },
-                    ))
-                    .child(div().flex_1())
-                    .child(label(
-                        self.data.rpm(i).map_or("—".into(), |r| format!("{r:.0}")),
-                        14.,
-                        TEXT,
-                    )),
+                    .child(
+                        label(
+                            self.data.fan_label(i),
+                            if compact { 13. } else { 14. },
+                            if active { TEXT } else { MUTED },
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                    )
+                    .child(
+                        label(
+                            self.data.rpm(i).map_or("—".into(), |r| format!("{r:.0}")),
+                            14.,
+                            TEXT,
+                        )
+                        .flex_none(),
+                    ),
             );
         }
         let node = f.node;
@@ -417,7 +432,11 @@ impl Desktop {
             .child(
                 row()
                     .justify_between()
-                    .child(label(format!("风扇 {}", f.selected + 1), 13., MUTED))
+                    .child(
+                        label(self.data.fan_label(f.selected), 13., MUTED)
+                            .min_w_0()
+                            .truncate(),
+                    )
                     .child(
                         row()
                             .gap(px(4.))
@@ -476,6 +495,7 @@ impl Desktop {
             );
         }
         if let Some((i, _)) = f.live {
+            let name = self.data.fan_label(i);
             let ack = self
                 .data
                 .sensors()
@@ -484,10 +504,10 @@ impl Desktop {
             params = params
                 .child(label(
                     ack.map_or_else(
-                        || format!("风扇 {} · 等待反馈", i + 1),
-                        |v| format!("风扇 {} · 已请求 {}% PWM", i + 1, v[1]),
+                        || format!("{name} · 等待反馈"),
+                        |v| format!("{name} · 已请求 {}%", v[1]),
                     ),
-                    13.,
+                    if compact { 12. } else { 13. },
                     RED_LIGHT,
                 ))
                 .child(btn("恢复主板自动控制", cx, |s| s.fan.release()));

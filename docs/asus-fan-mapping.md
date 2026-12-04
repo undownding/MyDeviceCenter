@@ -1,0 +1,47 @@
+# TX GAMING B860M WIFI 的风扇接口映射
+
+主板固件列出六路测速和五路独立控制。LibreHardwareMonitor（LHM）按 Nuvoton NCT6701D 芯片顺序暴露七个槽位。两个列表的顺序不同。例如，Fan Xpert 的第一项是 CPU Fan，LHM 的第一项却是 CHA_FAN1。应用按两边共有的 Super I/O 寄存器组编号（`SIOBank`）匹配接口，保留 LHM 原始索引收发指令。
+
+| 原显示 | LHM 索引 | SIOBank（十六进制） | 固件 FanName | 测速 Sensor_Id | 控制 Index | 桌面显示 |
+| --- | ---: | ---: | --- | ---: | ---: | --- |
+| Fan #1 | 0 | 01 | Chassis Fan 1 | 2 | 1 | CHA_FAN1 |
+| Fan #2 | 1 | 02 | CPU Fan | 0 | 0 | CPU_FAN |
+| Fan #3 | 2 | 03 | Chassis Fan 2 | 3 | 2 | CHA_FAN2 |
+| Fan #4 | 3 | 08 | Chassis Fan 3 | 4 | 3 | CHA_FAN3 |
+| Fan #5 | 4 | 09 | 无记录 | — | — | 隐藏 |
+| Fan #6 | 5 | 0A | CPU Optional Fan | 1 | — | CPU_OPT，只读 |
+| Fan #7 | 6 | 0B | AIO Pump | 5 | 4 | AIO_PUMP |
+
+接口名描述主板接针。机箱内的位置、分线器后连接的风扇数量和风扇型号仍需看实际接线。表中缺少 09 组的测速和控制记录，因此桌面隐藏该槽位。仅凭缺少记录无法证明 PCB 没有焊接引脚。具名接口在停转或空载时仍显示 0 RPM，缺少读数时调节页显示“—”。
+
+## 名称从哪里来
+
+从[华硕 Armoury Crate 离线包](https://www.asus.com/us/supportonly/armoury%20crate/helpdesk_download/) 1.6.2.4 中提取 AiSuiteSDK 1.04.07，静态检查华硕签名有效的 32 位 `FanInfofromProtocol.dll` 和 AsusFanCtrlSvc 2.05.06 随附的 `Fan6.proto`。DLL 的 SHA-256 为 `A36AFA2B04DA891A553173DF1509B14E526D5700134EE7953C54B221E8E7296A`。以下相对虚拟地址仅适用于这一份文件。
+
+| 入口或证据 | 静态分析结果 |
+| --- | --- |
+| `Initialize`（RVA `0x14520`） | 获取管理器并检查其初始化状态。 |
+| `GetFanCount`（`0x14650`） | 用管理器偏移 `0x1C` 和 `0x20` 的指针差除以 4，得到条目数。 |
+| `GetFanName`（`0x14710`） | 转入 `0x1A890`，按传入索引取条目，复制条目偏移 `0x08` 的字符串。 |
+| `GetFanNameID`（`0x146B0`） | 返回同一条目偏移 `0xB4` 的整数。名称 ID 和数组下标是两个字段。 |
+| 反射和排序相关字符串 | 可见 `FanInfo.data`、`asus.fan.Fan_Info`、`SWVersion`、`Fan.proto` 至 `Fan6.proto`、`CollectFANIndexInfo` 和 `resort by FanCtrlID`。这些线索指向版本化的 Protobuf 表和经过整理的控制项列表。 |
+
+卸载奥创后，本机只留下了五项校准记录，缺少 `FanInfo.data`。校准文件可以交叉核对名称，但没有完整的测速表。上述反汇编说明了名称的读取方式，无法单独确定这块板的接线。具体映射取自以下固件数据。
+
+## 从官方固件复核
+
+1. 在[华硕主板支持页](https://www.asus.com.cn/motherboards-components/motherboards/others/tx-gaming-b860m-wifi/helpdesk_bios?model2Name=TX-GAMING-B860M-WIFI)下载与调研机器相同的 [BIOS 3011](https://dlcdnets.asus.com/pub/ASUS/mb/BIOS/TX-GAMING-B860M-WIFI-ASUS-3011.ZIP)。ZIP 的 SHA-256 为 `B51F74C3BFF82F998486EABB231BF0E2AE2856DAF98F0925EAEB9CAF27B68AB8`。只解压 CAP 文件，无需刷写。
+2. 从原始 CAP 的零基文件偏移 `0xA61CE0` 读取 `0xCA6` 字节，结束位置 `0xA62986` 不含在内。该段的 SHA-256 为 `04BAE90FD601AB0273BDA95A8A47EDCE1E84D4B48BE8F72785A414A764F878B1`。其他版本的偏移可能不同。
+3. 依据 `Fan6.proto` 按 `asus.fan.Fan_Info` 解码。字段 1 和 2 分别是版本字符串 `6` 和 `3`。字段 20 为五条 `FanCtrls`，字段 21 为六条 `FanRPMSensors`，字段 22 为三条温度记录。两个风扇子表的字段 2 分别表示控制索引和测速编号，字段 3 是名称，字段 5 是 `SIOBank`。按名称和组号交叉核对。不要用字段 4 的枚举标签替换名称，例如该固件中 Chassis Fan 1 的名称 ID 为 3，与随包枚举的标签不一致。
+4. 对照 [LHM v0.9.6 的 Nct677X.cs](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/Motherboard/Lpc/Nct677X.cs#L79-L84)。控制命令和模式数组的高字节均依次为 `01 02 03 08 09 0A 0B`。结合固件的测速与控制组号得到上表。LHM 的[测速计数器数组](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/Motherboard/Lpc/Nct677X.cs#L150-L176)使用另一套地址，不能把固件的 `Reg_High` 直接当成 LHM 的计数器地址。
+
+另行校验过官方 0606、1801、3410 三版 ZIP 的 SHA-256，核对了各版 CAP 中的名称及其组号，结果与 3011 一致。应用按主板型号适配，未逐版限制 BIOS。今后若固件改变接线描述，需要重新复核。
+
+## 实现和验证边界
+
+- [采集与解析](../crates/core/src/board.rs)对完整板名做匹配，允许省略 ASUS 前缀。只给 `Nuvoton NCT6701D` 的 `/lpc/nct6701d/0/fan/{i}` 转速记录改名。命令行保留七路原始索引，不同芯片、显卡和其他主板保留原名。
+- [桌面端](../crates/desktop/src/desktop/telemetry.rs)可处理旧服务发来的编号名称。连接前用 SMBIOS 型号预览。隐藏槽位不改变曲线、反馈或控制命令的索引。没有已知映射的主板继续显示名称或序号。
+- [采集脚本](../crates/core/src/sensors.ps1)和服务请求校验均只允许索引 0、1、2、3、6。固件表只能缩小可控范围，仍需实际控制接口、有效包温和正转速。旧服务需更新才能在服务端执行新限制。
+- `cargo test --workspace --locked` 覆盖顺序打乱、跨设备误匹配、旧服务报告、隐藏槽位、零转速及无独立控制的通道。复核实机时可用 `cargo run -p mdc-cli -- board 0` 对照接线。此次未进行逐路调速实验。
+
+运行时不加载华硕 DLL，不读取校准文件或固件镜像。仓库和便携包均不包含这些调研样本。

@@ -102,9 +102,11 @@ try {
             foreach ($chip in $hardware.SubHardware) {
                 $chip.Update()
                 foreach ($s in $chip.Sensors) {
-                    if ($hardware.Name -match '(^| )TX GAMING B860M WIFI$' -and
+                    # Only the five independent control banks in the TX firmware.
+                    # No header is listed for channel 4. Channel 5 (CPU_OPT) is RPM-only.
+                    if ($hardware.Name -match '^(ASUS )?TX GAMING B860M WIFI$' -and
                         $chip.Name -eq 'Nuvoton NCT6701D' -and $s.SensorType -eq 'Control' -and
-                        $null -ne $s.Control -and $s.Identifier.ToString() -match '^/lpc/nct6701d/0/control/([0-6])$') {
+                        $null -ne $s.Control -and $s.Identifier.ToString() -match '^/lpc/nct6701d/0/control/([0-3]|6)$') {
                         $idx = [int]$Matches[1]
                         $controls[$idx] = $s.Control
                         $report.controls += $idx

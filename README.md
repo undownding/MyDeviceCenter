@@ -20,7 +20,7 @@ GPUI 的 Release 着色器编译需要 Windows SDK 的 `fxc.exe`。自动查找�
 | 页面 | 功能 |
 | --- | --- |
 | 控制面板 | 每秒采集 CPU、内存、磁盘和 NVIDIA 显卡数据。不可用的读数显示为 `—` |
-| 风扇调节 | 七个通道、四种预设、八点曲线和固定占空比。满足条件后可应用至单个风扇 |
+| 风扇调节 | TX GAMING B860M WIFI 显示六个[主板接口](docs/asus-fan-mapping.md)，其中五路可独立调速。支持四种预设、八点曲线和固定占空比 |
 | 灯效与 CHERRY | USB HID 直连主板 ARGB 与 CHERRY MX 1.1 TKL。内存恒亮调色为实验功能。逐键配色仅预览 |
 | 监控与服务 | 安装、启动或移除服务，控制本次主板监控，查看 NVML、PawnIO、HID 与诊断信息 |
 

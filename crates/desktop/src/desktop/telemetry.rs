@@ -205,9 +205,12 @@ impl Telemetry {
                             }
                             Event::Probe(p) => d.probe = Some(p),
                             Event::Error(err) => d.error = Some(err),
-                            Event::Board(b, reply) => {
+                            Event::Board(mut b, reply) => {
                                 if d.active.load(Ordering::Acquire) {
                                     d.waiting_for_board = false;
+                                    if let Ok(sensors) = &mut b.sensors {
+                                        sensors.apply_fan_profile();
+                                    }
                                     d.board = Some(b);
                                     let _ = reply.send(ui.fan.request(d));
                                 }
@@ -391,12 +394,23 @@ impl Telemetry {
         }
     }
     pub fn rpm(&self, i: usize) -> Option<f32> {
-        let id = format!("/lpc/nct6701d/0/fan/{i}");
-        self.sensors()?
-            .channels
-            .iter()
-            .find(|c| c.unit == "RPM" && c.id == id)
-            .map(|c| c.value)
+        self.sensors()?.fan(i).map(|c| c.value)
+    }
+    pub fn fan_headers(&self) -> Option<&'static board::FanHeaders> {
+        // Without a live sample, the SMBIOS model still identifies the preview.
+        let model = self
+            .sensors()
+            .map(|s| s.motherboard.as_str())
+            .filter(|m| !m.is_empty())
+            .or_else(|| self.system()?.board.as_deref())?;
+        board::fan_headers(model)
+    }
+    pub fn fan_label(&self, i: usize) -> String {
+        self.fan_headers()
+            .and_then(|h| h[i])
+            .or_else(|| self.sensors()?.fan(i).map(|c| c.name.as_str()))
+            .filter(|n| !n.trim().is_empty() && !n.starts_with("Fan #"))
+            .map_or_else(|| format!("风扇 {}", i + 1), str::to_owned)
     }
     pub fn status(&self) -> &'static str {
         match (
