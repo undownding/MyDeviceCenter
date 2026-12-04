@@ -40,7 +40,7 @@ TX GAMING B860M WIFI 的控制面板和调节页按[固件风扇表](asus-fan-ma
 | --- | --- | --- |
 | 主板 ARGB | `0B05:19AF`，固件 `AULA3-AR32-0309` 返回 3 路 ARGB、0 个固定灯区。逐路发送后确认机箱灯变成低亮度橙色 | 选择全部或 1、2、3 号接针，每路 1 至 120 颗，默认 20 颗。仅向固件报告的分区写入 |
 | CHERRY MX 1.1 TKL | `046A:01BC` 收到恒亮回复，实体键盘已确认显示低亮度青蓝色 | 整盘使用键盘内置模式。恒亮以外的模式尚未逐项实测。闪烁跳过键盘，87 键逐键编辑仅预览 |
-| 内存 RGB | 两条 XPG DDR5 型号已核实。最近一次设置进程返回失败，尚未确认变色 | 实验性恒亮和关闭，默认不勾选。仅在识别到两个匹配的 ENE 灯控设备后发送颜色 |
+| 内存 RGB | 两条 XPG DDR5 的蓝青色恒亮已通过独立程序回读与目视验证，桌面服务路径和关闭尚未单独实测 | 实验性恒亮和关闭，默认不勾选。仅在识别到两个匹配的 ENE 灯控设备后发送颜色 |
 
 ### 内存调色
 
@@ -50,6 +50,35 @@ TX GAMING B860M WIFI 的控制面板和调节页按[固件风扇表](asus-fan-ma
 - `scripts/fetch-lhm.ps1` 下载后自动提取 `target/SmbusI801.bin`。已有 LibreHardwareMonitor 0.9.6 ZIP 时可以单独运行 `scripts/prepare-smbus.ps1`。便携包包含该模块和原始 ZIP，不会安装驱动。
 - 访问前获取 `Global\Access_SMBUS.HTP.Method` 互斥锁。仅尝试已经分配地址的 ENE 设备。校验芯片标识、灯珠数量及内存分区，拒绝未知控制器。不会写 SPD、重映射地址或提交掉电保存。退出或重启后的颜色由硬件决定。
 - 参考 [PawnIO I801 模块](https://github.com/namazso/PawnIO.Modules/blob/master/SmbusI801.p)、[OpenRGB ENE 识别](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/ENESMBusController/ENESMBusControllerDetect.cpp)与[颜色排列](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/ENESMBusController/ENESMBusController.cpp)。
+
+#### XPG 实机调研记录（2026-12-05）
+
+**两条内存均已实测变色。** 在 TX GAMING B860M WIFI 上，A、B 通道的 DIMM1 均为 XPG `AX5U6400C3232G-DBROG`，配置速率 6400 MT/s。[PawnIO I801](https://github.com/namazso/PawnIO.Modules/blob/dd4132968604785be4edb9d577a552a8e87d4af3/SmbusI801.p#L643-L770) 返回 PCI 标识 `8086:7F23`。实测只在两个地址获得匹配的 ENE 签名，不根据地址推断物理插槽。
+
+| 本次地址 | 固件 | 灯珠数（`0x1C02`） | 首个分区（`0x1C13`） |
+| --- | --- | --- | --- |
+| `0x71` | `AUDA0-E6K5-0101` | 8 | `0x05` |
+| `0x73` | `AUDA0-E6K5-0101` | 8 | `0x05` |
+
+旧版只接受 `AUMA0` 系列并检查 `0x1C1B`，会跳过这两条内存。[OpenRGB 固件分类](https://github.com/CalcProgrammer1/OpenRGB/blob/7c0a47cd1f5826359fd044a15f469866e75d5024/Controllers/ENESMBusController/ENESMBusController.cpp#L124-L292)将这些旧候选归在主板或显卡分支。实测的 AUDA 固件使用 [V1 分区表和 V2 颜色区](https://github.com/CalcProgrammer1/OpenRGB/blob/7c0a47cd1f5826359fd044a15f469866e75d5024/Controllers/ENESMBusController/ENESMBusController.h#L32-L45)。现仅在 PCI 标识、两条内存型号、固件、灯珠数和首个分区均符合实测条件时调色。地址在 `0x70–0x76` 内动态识别。
+
+独立程序分别发送了低亮橙色 `#401100` 和蓝青色 `#00B8FF`。两次均成功回读两条的直接模式和全部 48 个颜色字节（每条 `0x8100–0x8117`，按 R、B、G 排列）。橙色目视难以分辨，蓝青色由用户确认两条均已变色。没有测试掉电保持、关闭或通过桌面服务调色。
+
+#### 复测和 UAC 范围
+
+1. **独立诊断需要 UAC。** 普通权限下从仓库根目录执行 `cargo build --locked --offline -p mdc-core --example rgb_test`。退出其他灯控软件后，在管理员 PowerShell 的仓库根目录执行下方命令，保留标准输出、错误和退出码。无需安装 MyDeviceCenter 服务。
+
+   ```powershell
+   $log = "target\dram-probe-$(Get-Date -Format yyyyMMdd-HHmmss)"
+   $p = Start-Process -FilePath '.\target\debug\examples\rgb_test.exe' -ArgumentList '--probe-memory' -WorkingDirectory $PWD.Path -NoNewWindow -Wait -PassThru -RedirectStandardOutput "$log.out.log" -RedirectStandardError "$log.err.log"
+   $p.ExitCode | Set-Content "$log.exit.log"
+   Get-Content "$log.out.log","$log.err.log","$log.exit.log" -Encoding UTF8
+   ```
+
+   探测先核对 I801 的 PCI 标识，只检查 `0x70–0x76`。签名全部匹配后才会写寄存器指针来读取固件和必要配置。无颜色、模式、保存或地址变更指令，不访问 SPD。退出码 0 表示恰好两条符合实测条件，诊断不会改变灯效。
+
+2. **独立试色需要 UAC。** 仅在确认允许更改灯效并保留测试色时，从仓库根目录执行 `.\target\debug\examples\rgb_test.exe --solid memory 00B8FF`。该命令只操作内存。回读成功后仍需目视确认。安装或更新 MyDeviceCenter 服务也需要 UAC，已安装新版服务后前台调色无需提权。
+3. **冲突排查。** 若 LightingService 正在运行，临时停止和恢复它可能需要 UAC。若所有地址均失败，检查日志中的驱动错误和总线占用。[OpenRGB 探测流程](https://github.com/CalcProgrammer1/OpenRGB/blob/7c0a47cd1f5826359fd044a15f469866e75d5024/Controllers/ENESMBusController/ENESMBusControllerDetect.cpp#L145-L205)还处理共享地址与重映射，本项目不执行这一步。
 
 ### 服务冲突与停止行为
 

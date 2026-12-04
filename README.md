@@ -42,7 +42,7 @@ GPUI 的 Release 着色器编译需要 Windows SDK 的 `fxc.exe`。自动查找�
 
 TX GAMING B860M WIFI 的实测固件提供三个 ARGB 接针，没有单独的板载固定灯区。每路默认发送 20 颗灯珠，可按实际长度调整。默认预览为恒亮橙色 `#FF4400`，启动时不会自动改写设备。
 
-**内存 RGB 为实验功能**，默认不勾选。选中后可应用恒亮或关闭，由服务经 PawnIO 执行。仅针对两条 XPG `AX5U6400C3232G-DBROG` 和支持的 ENE 控制器。最近一次实机设置返回失败，仍需确认具体控制器。已有主板 ZIP 的开发环境执行 `.\scripts\prepare-smbus.ps1` 可提取签名模块。详见[原生灯光与实测范围](docs/hardware-controls.md#原生灯光与实测范围)。
+**内存 RGB 为实验功能**，默认不勾选。选中后可应用恒亮或关闭，由服务经 PawnIO 执行。已用独立测试程序在 TX GAMING B860M WIFI 上验证两条 XPG `AX5U6400C3232G-DBROG` 的蓝青色恒亮，均回读一致并目视确认。仅支持实测的 ENE 固件和灯珠布局。旧版服务需要更新才能使用此适配。已有主板 ZIP 的开发环境执行 `.\scripts\prepare-smbus.ps1` 可提取签名模块。详见[原生灯光与实测范围](docs/hardware-controls.md#原生灯光与实测范围)。
 
 ### 命令行诊断
 

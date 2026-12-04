@@ -4,6 +4,12 @@ use mdc_core::rgb::{self, KeyboardMode};
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some("--probe-memory") if args.next().is_none() => {
+            mdc_core::dram::probe(
+                std::path::Path::new("target/SmbusI801.bin"),
+                &mut std::io::stdout().lock(),
+            )?;
+        }
         Some("--solid") => {
             let target = args.next().unwrap_or_default();
             let color = args
