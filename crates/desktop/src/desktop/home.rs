@@ -271,7 +271,7 @@ fn group(
         );
         if let Some(f) = fraction {
             item = item.child(div().h(px(4.)).bg(rgb(LINE)).when(f > 0., |d| {
-                d.child(div().h_full().w(relative(f)).bg(accent_gradient()))
+                d.child(div().h_full().w(relative(f)).bg(gradient(0x554bff, RED)))
             }));
         }
         list = list.child(item);
