@@ -35,9 +35,15 @@ pub fn check() -> io::Result<()> {
     Ok(())
 }
 
-// Only a deliberate setup action can request elevation. Neither monitoring nor lighting
-// ever invokes this path, including when the automatic connection preference is set.
-pub fn setup(install: bool) -> io::Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setup {
+    Install,
+    Start,
+    Uninstall,
+}
+
+// Only an explicit service management action may request elevation.
+pub fn setup(action: Setup) -> io::Result<()> {
     use std::os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -61,10 +67,10 @@ pub fn setup(install: bool) -> io::Result<()> {
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
         lpVerb: windows_sys::w!("runas"),
         lpFile: path.as_ptr(),
-        lpParameters: if install {
-            windows_sys::w!("--install")
-        } else {
-            windows_sys::w!("--start")
+        lpParameters: match action {
+            Setup::Install => windows_sys::w!("--install"),
+            Setup::Start => windows_sys::w!("--start"),
+            Setup::Uninstall => windows_sys::w!("--uninstall"),
         },
         ..Default::default()
     };
@@ -73,7 +79,7 @@ pub fn setup(install: bool) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     if info.hProcess.is_null() {
-        return Err(io::Error::other("未能启动服务安装程序"));
+        return Err(io::Error::other("未能启动服务管理程序"));
     }
     // SAFETY: SEE_MASK_NOCLOSEPROCESS transfers the returned process handle to us.
     let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
@@ -84,9 +90,7 @@ pub fn setup(install: bool) -> io::Result<()> {
             || GetExitCodeProcess(process.as_raw_handle(), &mut code) == 0
             || code != 0
         {
-            return Err(io::Error::other(
-                "服务安装或启动失败，请检查 Windows 服务状态与安装目录",
-            ));
+            return Err(io::Error::other("请检查 Windows 服务状态与安装目录"));
         }
     }
     Ok(())

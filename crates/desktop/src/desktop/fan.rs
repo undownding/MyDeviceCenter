@@ -265,16 +265,17 @@ fn plot(b: Bounds<Pixels>, win: &mut Window, c: Channel, node: usize, temp: Opti
 }
 impl Desktop {
     pub fn presets(&self, cx: &mut Context<Self>) -> Div {
-        let mut buttons = row().gap(px(9.)).w_full();
+        let home = self.page == Page::Home;
+        let mut buttons = row().gap(px(4.)).w_full();
         for (i, (name, glyph)) in MODES.iter().copied().enumerate() {
             let active = self.fan.mode == i;
             buttons = buttons.child(
                 tap(("mode", i), cx, move |s| s.fan.mode = i)
                     .flex_1()
-                    .h(px(if self.page == Page::Home { 117. } else { 94. }))
+                    .h(px(if home { 96. } else { 44. }))
                     .justify_center()
-                    .flex_col()
-                    .gap(px(11.))
+                    .when(home, |button| button.flex_col())
+                    .gap(px(8.))
                     .border_b_2()
                     .border_color(transparent_black())
                     .when(active, |d| {
@@ -284,7 +285,11 @@ impl Desktop {
                             linear_color_stop(rgb(0x40181f), 1.),
                         ))
                     })
-                    .child(icon(glyph, 33., if active { RED } else { MUTED }))
+                    .child(icon(
+                        glyph,
+                        if home { 26. } else { 19. },
+                        if active { RED } else { MUTED },
+                    ))
                     .child(label(name, 14., if active { TEXT } else { MUTED })),
             )
         }
@@ -294,39 +299,50 @@ impl Desktop {
         let f = &self.fan;
         let c = f.channel();
         let temp = self.data.sensors().and_then(|s| s.cpu_package_c);
-        let compact = w < 980.;
+        let compact = w < 940. || h < 700.;
         let mut channels = col()
-            .gap(px(6.))
-            .w(px(if compact { 160. } else { 206. }))
-            .child(heading("风扇通道"))
-            .child(div().h(px(10.)));
+            .gap(px(4.))
+            .flex_none()
+            .w(px(if compact { 144. } else { 176. }))
+            .child(
+                row()
+                    .h(px(36.))
+                    .pr(px(10.))
+                    .justify_between()
+                    .child(heading("风扇通道"))
+                    .child(label("RPM", 12., DIM)),
+            );
         for i in 0..7 {
             let active = f.selected == i;
             channels = channels.child(
                 tap(("fan", i), cx, move |s| s.fan.selected = i)
                     .gap(px(8.))
                     .px(px(10.))
-                    .h(px(44.))
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(if active { CYAN } else { LINE }))
-                    .child(icon("fan", 17., if active { CYAN } else { MUTED }))
-                    .child(format!("风扇 {}", i + 1))
+                    .h(px(if compact { 34. } else { 38. }))
+                    .border_l_2()
+                    .border_color(transparent_black())
+                    .when(active, |d| d.bg(rgb(0x302026)).border_color(rgb(RED)))
+                    .child(icon("fan", 16., if active { RED } else { DIM }))
+                    .child(label(
+                        format!("风扇 {}", i + 1),
+                        14.,
+                        if active { TEXT } else { MUTED },
+                    ))
                     .child(div().flex_1())
                     .child(label(
                         self.data.rpm(i).map_or("—".into(), |r| format!("{r:.0}")),
-                        13.,
+                        14.,
                         TEXT,
-                    ))
-                    .child(label("RPM", 11., DIM)),
+                    )),
             );
         }
         let node = f.node;
         let (x, y) = c.points[node];
-        let height = (h - 455.).clamp(240., 420.);
+        let height = (h - 348.).clamp(210., 364.).min(w * 0.32).round();
         let chart = col()
             .flex_1()
-            .gap(px(16.))
+            .min_w_0()
+            .gap(px(10.))
             .child(
                 row()
                     .child(tab("智能模式", !c.fixed, cx, |s| {
@@ -342,9 +358,9 @@ impl Desktop {
                     .child(label("PWM (%)", 13., MUTED))
                     .child(label(
                         if c.fixed {
-                            format!("固定  {}%", c.duty)
+                            format!("固定 {}%", c.duty)
                         } else {
-                            format!("节点 {}     {x} °C   /   {y}%", node + 1)
+                            format!("节点 {} · {x} °C / {y}%", node + 1)
                         },
                         13.,
                         TEXT,
@@ -357,7 +373,7 @@ impl Desktop {
                         col()
                             .h(px(height + 16.))
                             .justify_between()
-                            .children((0..=5).rev().map(|i| label((i * 20).to_string(), 11., DIM))),
+                            .children((0..=5).rev().map(|i| label((i * 20).to_string(), 12., DIM))),
                     )
                     .child(
                         widgets::surface(Drag::Curve, cx, move |b, win| {
@@ -371,14 +387,14 @@ impl Desktop {
                 row()
                     .ml(px(33.))
                     .justify_between()
-                    .children((0..=5).map(|i| label(format!("{}°", i * 20), 11., DIM))),
+                    .children((0..=5).map(|i| label(format!("{}°", i * 20), 12., DIM))),
             )
             .child(
                 row()
                     .justify_between()
                     .child(label(
-                        temp.map_or("CPU Package   —".into(), |t| {
-                            format!("CPU Package   {t:.1} °C")
+                        temp.map_or("CPU Package —".into(), |t| {
+                            format!("CPU Package {t:.1} °C")
                         }),
                         12.,
                         0xf4bd42,
@@ -394,25 +410,30 @@ impl Desktop {
                     )),
             );
         let mut params = col()
-            .w(px(if compact { 167. } else { 235. }))
-            .gap(px(19.))
-            .child(heading("转速反馈"))
+            .w(px(if compact { 164. } else { 200. }))
+            .flex_none()
+            .gap(px(if compact { 10. } else { 14. }))
+            .child(row().h(px(36.)).child(heading("转速反馈")))
             .child(
-                row().gap(px(12.)).child(icon("fan", 38., MUTED)).child(
-                    col()
-                        .child(label(format!("风扇 {}", f.selected + 1), 13., MUTED))
-                        .child(bold(
-                            self.data
-                                .rpm(f.selected)
-                                .map_or("— RPM".into(), |v| format!("{v:.0} RPM")),
-                            21.,
-                        )),
-                ),
+                row()
+                    .justify_between()
+                    .child(label(format!("风扇 {}", f.selected + 1), 13., MUTED))
+                    .child(
+                        row()
+                            .gap(px(4.))
+                            .child(bold(
+                                self.data
+                                    .rpm(f.selected)
+                                    .map_or("—".into(), |v| format!("{v:.0}")),
+                                18.,
+                            ))
+                            .child(label("RPM", 12., DIM)),
+                    ),
             )
             .child(
                 row()
                     .justify_between()
-                    .child("预览 PWM")
+                    .child(label("预览 PWM", 13., MUTED))
                     .child(bold(target(c, temp), 16.)),
             );
         if c.fixed {
@@ -467,7 +488,7 @@ impl Desktop {
                         |v| format!("风扇 {} · 已请求 {}% PWM", i + 1, v[1]),
                     ),
                     13.,
-                    CYAN,
+                    RED_LIGHT,
                 ))
                 .child(btn("恢复主板自动控制", cx, |s| s.fan.release()));
         } else if f.fault {
@@ -478,14 +499,14 @@ impl Desktop {
             );
         }
         col()
-            .gap(px(26.))
+            .gap(px(if compact { 16. } else { 20. }))
             .child(
                 row()
                     .justify_between()
-                    .child(bold("风扇调节", 29.))
+                    .child(page_title("风扇调节"))
                     .child(label(
                         format!(
-                            "固件策略    {}     ·     应用后仅控制一路，最低 40%，85 °C 全速",
+                            "固件策略 {} · 应用后仅控制一路，最低 40%，85 °C 全速",
                             self.data.profile()
                         ),
                         13.,
@@ -494,15 +515,15 @@ impl Desktop {
             )
             .child(
                 row()
-                    .gap(px(26.))
-                    .child(div().flex_1().child(self.presets(cx)))
+                    .justify_between()
+                    .gap(px(20.))
+                    .child(div().flex_1().max_w(px(640.)).child(self.presets(cx)))
                     .child(btn("恢复默认值", cx, |s| s.fan = Fans::default())),
             )
-            .child(div().h(px(1.)).bg(rgb(LINE)))
             .child(
                 row()
                     .items_start()
-                    .gap(px(if compact { 23. } else { 40. }))
+                    .gap(px(if compact { 20. } else { 32. }))
                     .child(channels)
                     .child(chart)
                     .child(params),

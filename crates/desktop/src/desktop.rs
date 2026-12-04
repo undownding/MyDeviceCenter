@@ -1,5 +1,4 @@
 mod assets;
-mod config;
 mod fan;
 mod home;
 mod lighting;
@@ -36,7 +35,7 @@ struct Desktop {
     page: Page,
     collapsed: bool,
     monitor_scroll: [gpui::ScrollHandle; 5],
-    config: config::Config,
+    confirm_remove: bool,
     picker: Option<picker::Picker>,
     palette: [Option<u32>; 8],
     fan: fan::Fans,
@@ -52,17 +51,12 @@ impl Desktop {
     fn new(window: &mut Window, cx: &mut Context<Self>, smoke: bool) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
-        let config = config::Config::load();
-        let mut data = Telemetry::start(cx, smoke);
-        if config.should_connect(smoke) && data.service_running() {
-            data.toggle();
-        }
         Self {
-            data,
+            data: Telemetry::start(cx, smoke),
             page: Page::Home,
             collapsed: false,
             monitor_scroll: Default::default(),
-            config,
+            confirm_remove: false,
             picker: None,
             palette: picker::load(),
             fan: Default::default(),
@@ -127,7 +121,7 @@ impl Desktop {
             .bg(rgb(0x19191b))
             .child(
                 tap("menu", cx, |s| s.collapsed = !s.collapsed)
-                    .h(px(54.))
+                    .h(px(48.))
                     .pl(px(19.))
                     .child(icon("menu", 19., MUTED)),
             );
@@ -143,9 +137,9 @@ impl Desktop {
             if idx == 1 || idx == 3 {
                 side = side.child(
                     div()
-                        .h(px(if self.collapsed { 19. } else { 49. }))
+                        .h(px(if self.collapsed { 16. } else { 42. }))
                         .pl(px(19.))
-                        .pt(px(22.))
+                        .pt(px(16.))
                         .when(!self.collapsed, |d| {
                             d.child(label(if idx == 1 { "硬件管理" } else { "外设" }, 12., DIM))
                         }),
@@ -154,9 +148,9 @@ impl Desktop {
             let active = self.page == page || (self.page == Page::Effects && page == Page::Sync);
             side = side.child(
                 tap(("nav", idx), cx, move |s| s.page = page)
-                    .h(px(49.))
+                    .h(px(44.))
                     .pl(px(15.))
-                    .gap(px(14.))
+                    .gap(px(12.))
                     .border_l_4()
                     .border_color(if active {
                         rgb(RED).into()
@@ -166,7 +160,7 @@ impl Desktop {
                     .when(active, |d| d.bg(gradient(0x511b24, 0x20191c)))
                     .child(icon(glyph, 19., if active { TEXT } else { MUTED }))
                     .when(!self.collapsed, |d| {
-                        d.child(label(name, 15., if active { TEXT } else { MUTED }))
+                        d.child(label(name, 14., if active { TEXT } else { MUTED }))
                     }),
             );
         }
@@ -177,8 +171,8 @@ impl Desktop {
                         .border_l_4()
                         .border_color(rgb(RED))
                 })
-                .h(px(64.))
-                .gap(px(14.))
+                .h(px(52.))
+                .gap(px(12.))
                 .pl(px(19.))
                 .border_t_1()
                 .border_color(rgb(LINE))
@@ -188,14 +182,16 @@ impl Desktop {
     }
 
     fn rail_width(&self) -> f32 {
-        if self.collapsed { 58. } else { 196. }
+        if self.collapsed { 58. } else { 176. }
     }
 
     fn key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = ev.keystroke.key.as_str();
         if k == "escape" {
             self.picker = None;
-            if self.page == Page::Settings {
+            if self.confirm_remove {
+                self.confirm_remove = false;
+            } else if self.page == Page::Settings {
                 self.page = Page::Home;
             }
             self.drag = None;
@@ -215,7 +211,8 @@ impl Desktop {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
-        let w = f32::from(viewport.width) - self.rail_width() - 72.;
+        let inset = if viewport.width < px(1200.) { 24. } else { 32. };
+        let w = f32::from(viewport.width) - self.rail_width() - 2. * inset;
         let h = f32::from(viewport.height) - TITLEBAR_HEIGHT;
         let page = match self.page {
             Page::Home => self.home(w, h, cx),
@@ -231,23 +228,16 @@ impl Render for Desktop {
             .min_w_0()
             .h_full()
             .overflow_y_scroll()
-            .child(
-                col()
-                    .w_full()
-                    .px(px(36.))
-                    .pt(px(28.))
-                    .pb(px(36.))
-                    .child(page),
-            );
+            .child(col().w_full().px(px(inset)).py(px(24.)).child(page));
         let mut root = col()
             .size_full()
             .relative()
             .overflow_hidden()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            .font_family("Microsoft YaHei UI")
+            .font(ui_font())
             .text_size(px(14.))
-            .line_height(relative(1.45))
+            .line_height(relative(1.5))
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 if e.pressed_button == Some(MouseButton::Left) && s.drag.is_some() {
@@ -270,8 +260,12 @@ impl Render for Desktop {
                     .child(self.sidebar(cx))
                     .child(main),
             );
-        if self.picker.is_some() {
-            let dialog = self.color_dialog(cx);
+        if self.confirm_remove || self.picker.is_some() {
+            let dialog = if self.confirm_remove {
+                self.remove_service_dialog(cx)
+            } else {
+                self.color_dialog(cx)
+            };
             root = root.child(
                 div()
                     .absolute()

@@ -182,7 +182,7 @@ impl Desktop {
         }
     }
     fn tabs(&self, cx: &mut Context<Self>) -> Div {
-        col().gap(px(30.)).child(bold("灯效同步", 29.)).child(
+        col().gap(px(20.)).child(page_title("灯效同步")).child(
             row()
                 .child(tab("同步设备", self.page == Page::Sync, cx, |s| {
                     s.page = Page::Sync
@@ -248,7 +248,9 @@ impl Desktop {
                                     .border_color(rgb(MUTED))
                                     .rounded(px(2.))
                                     .when(checked, |d| {
-                                        d.bg(rgb(TEXT)).child(icon("check", 14., BG))
+                                        d.bg(rgb(0xb4142b))
+                                            .border_color(rgb(RED))
+                                            .child(icon("check", 14., TEXT))
                                     }),
                             )
                             .child(label(format!("{} · {}", DEVICES[i], status[i]), 13., MUTED)),
@@ -313,7 +315,7 @@ impl Desktop {
                     .child(heading("同步灯效"))
                     .child(label(
                         format!(
-                            "{}    ·    亮度 {}%",
+                            "{} · 亮度 {}%",
                             EFFECTS[l.shared.mode].0, l.shared.brightness
                         ),
                         14.,
@@ -346,7 +348,7 @@ impl Desktop {
             if self.page == Page::Keyboard && i == 2 {
                 continue;
             }
-            let color = if e.mode == i { CYAN } else { MUTED };
+            let selected = e.mode == i;
             modes = modes.child(
                 tap(("effect", i), cx, move |s| s.edit_effect().mode = i)
                     .flex_1()
@@ -354,8 +356,8 @@ impl Desktop {
                     .gap(px(12.))
                     .flex_col()
                     .justify_center()
-                    .child(icon(glyph, 36., color))
-                    .child(label(name, 13., color)),
+                    .child(icon(glyph, 36., if selected { RED } else { MUTED }))
+                    .child(label(name, 13., if selected { RED_LIGHT } else { MUTED })),
             );
         }
         modes
@@ -438,7 +440,7 @@ impl Desktop {
                     headers = headers.child(
                         btn(name, cx, move |s| s.lights.header = i as u8)
                             .when(self.lights.header == i as u8, |d| {
-                                d.border_color(rgb(CYAN)).text_color(rgb(CYAN))
+                                d.border_color(rgb(RED)).text_color(rgb(RED_LIGHT))
                             }),
                     );
                 }
@@ -615,7 +617,7 @@ impl Desktop {
                 .child(heading("逐键配色"))
                 .child(label(
                     format!(
-                        "已上色 {} / 87 键    ·    选择颜色后点击键帽",
+                        "已上色 {} / 87 键 · 选择颜色后点击键帽",
                         l.paint.iter().flatten().count()
                     ),
                     13.,
@@ -672,7 +674,7 @@ impl Desktop {
                             }
                         },
                     )
-                    .border_color(rgb(CYAN)),
+                    .border_color(rgb(RED)),
                 );
             }
             let hint = if !running && e.keyboard_mode().is_none() {
@@ -696,7 +698,7 @@ impl Desktop {
             .child(
                 row()
                     .justify_between()
-                    .child(bold("CHERRY MX 1.1 TKL", 27.))
+                    .child(page_title("CHERRY MX 1.1 TKL"))
                     .child(
                         row()
                             .gap(px(19.))
@@ -717,7 +719,7 @@ impl Desktop {
                                                 div()
                                                     .size(px(15.))
                                                     .rounded(px(2.))
-                                                    .bg(rgb(if l.sync[1] { CYAN } else { DIM })),
+                                                    .bg(rgb(if l.sync[1] { RED } else { DIM })),
                                             ),
                                     ),
                             ),
@@ -734,10 +736,7 @@ impl Desktop {
                     }))
                     .child(div().flex_1())
                     .child(label(
-                        format!(
-                            "{}    ·    整盘 HID 直连，逐键仅预览",
-                            self.data.hid("046A:01BC")
-                        ),
+                        format!("{} · 整盘 HID 直连，逐键仅预览", self.data.hid("046A:01BC")),
                         13.,
                         DIM,
                     )),

@@ -5,10 +5,21 @@ pub const BG: u32 = 0x101011;
 pub const PANEL: u32 = 0x1c1c1f;
 pub const LINE: u32 = 0x343438;
 pub const RED: u32 = 0xff243e;
-pub const CYAN: u32 = 0x20e8e5;
+pub const RED_LIGHT: u32 = 0xff7585;
 pub const TEXT: u32 = 0xf2f2f4;
 pub const MUTED: u32 = 0xbcbcc3;
 pub const DIM: u32 = 0x93939e;
+
+pub fn ui_font() -> gpui::Font {
+    gpui::Font {
+        fallbacks: Some(gpui::FontFallbacks(
+            vec!["Noto Sans SC".into(), "Microsoft YaHei UI".into()].into(),
+        )),
+        features: gpui::FontFeatures(vec![("kern".into(), 1), ("tnum".into(), 1)].into()),
+        ..gpui::font("Segoe UI")
+    }
+}
+
 pub fn row() -> Div {
     div().flex().items_center()
 }
@@ -16,14 +27,25 @@ pub fn col() -> Div {
     div().flex().flex_col()
 }
 pub fn label(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
+    // Use even line boxes so vertically centered readouts land on whole pixels.
+    let line_height = match size as u32 {
+        0..=12 => 18.,
+        13..=14 => 20.,
+        15..=16 => 24.,
+        _ => 28.,
+    };
     div()
         .text_size(px(size))
+        .line_height(px(line_height))
         .text_color(rgb(color))
         .whitespace_nowrap()
         .child(text.into())
 }
 pub fn bold(text: impl Into<SharedString>, size: f32) -> Div {
-    label(text, size, TEXT).font_weight(FontWeight::BOLD)
+    label(text, size, TEXT).font_weight(FontWeight::SEMIBOLD)
+}
+pub fn page_title(text: &'static str) -> Div {
+    bold(text, 24.).line_height(px(32.))
 }
 pub fn icon(id: &'static str, size: f32, color: u32) -> Svg {
     svg()
@@ -34,9 +56,9 @@ pub fn icon(id: &'static str, size: f32, color: u32) -> Svg {
 }
 pub fn heading(text: &'static str) -> Div {
     row()
-        .gap(px(10.))
-        .child(icon("stripes", 30., RED))
-        .child(bold(text, 17.))
+        .gap(px(8.))
+        .child(icon("stripes", 22., RED))
+        .child(label(text, 16., TEXT).font_weight(FontWeight::MEDIUM))
 }
 pub fn gradient(a: u32, b: u32) -> Background {
     linear_gradient(
@@ -44,6 +66,9 @@ pub fn gradient(a: u32, b: u32) -> Background {
         linear_color_stop(rgb(a), 0.),
         linear_color_stop(rgb(b), 1.),
     )
+}
+pub fn accent_gradient() -> Background {
+    gradient(RED_LIGHT, RED)
 }
 pub fn tap(
     id: impl Into<ElementId>,
@@ -66,8 +91,10 @@ pub fn btn(
     act: impl Fn(&mut Desktop) + 'static,
 ) -> Stateful<Div> {
     tap(name, cx, act)
-        .px(px(15.))
-        .h(px(35.))
+        .px(px(13.))
+        .h(px(32.))
+        .text_size(px(13.))
+        .line_height(px(20.))
         .border_1()
         .border_color(rgb(0x5b5b61))
         .rounded(px(3.))
@@ -82,8 +109,8 @@ pub fn tab(
 ) -> Stateful<Div> {
     tap(name, cx, act)
         .justify_center()
-        .w(px(146.))
-        .h(px(46.))
+        .px(px(20.))
+        .h(px(36.))
         .border_b_2()
         .text_color(rgb(MUTED))
         .border_color(rgb(LINE))
@@ -91,7 +118,7 @@ pub fn tab(
             d.bg(gradient(0x32171c, 0x211518))
                 .border_color(rgb(RED))
                 .text_color(rgb(TEXT))
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::MEDIUM)
         })
         .child(name)
 }
@@ -191,7 +218,7 @@ pub fn slider(
                 ));
                 window.paint_quad(fill(
                     Bounds::new(point(b.left(), y - px(2.)), size(x - b.left(), px(4.))),
-                    gradient(0xb7fffa, CYAN),
+                    accent_gradient(),
                 ));
                 window.paint_quad(
                     fill(

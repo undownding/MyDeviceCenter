@@ -238,7 +238,7 @@ impl Desktop {
                         .h(px(33.))
                         .border_1()
                         .border_color(rgb(if active {
-                            if p.valid() { CYAN } else { RED }
+                            if p.valid() { RED } else { 0xffbf69 }
                         } else {
                             0x636369
                         }))
@@ -281,11 +281,7 @@ impl Desktop {
                 .size(px(34.))
                 .justify_center()
                 .border_1()
-                .border_color(rgb(if p.selected == Some(i) {
-                    CYAN
-                } else {
-                    0x66666a
-                }))
+                .border_color(rgb(if p.selected == Some(i) { RED } else { 0x66666a }))
                 .child(div().size(px(24.)).bg(rgb(p.palette[i].unwrap_or(PANEL)))),
             );
         }

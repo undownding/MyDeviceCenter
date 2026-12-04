@@ -244,22 +244,24 @@ fn group(
     compact: bool,
     scroll: &gpui::ScrollHandle,
 ) -> Div {
-    let gap = if compact { 6. } else { 9. };
+    let gap = if compact { 6. } else { 8. };
     let panel = col().flex_1().min_w_0().gap(px(gap)).child(
         row()
             .justify_between()
-            .child(bold(name, if compact { 20. } else { 24. }))
-            .child(icon("stripes", 31., LINE)),
+            .child(
+                label(name, if compact { 18. } else { 20. }, TEXT).font_weight(FontWeight::MEDIUM),
+            )
+            .child(icon("stripes", 24., LINE)),
     );
     let mut list = col()
         .id(name)
         .w_full()
-        .max_h(px(if compact { 183. } else { 226. }))
+        .max_h(px(if compact { 202. } else { 224. }))
         .gap(px(gap))
         .overflow_y_scroll()
         .track_scroll(scroll);
     for Metric(name, val, fraction) in items {
-        let size = if compact { 12. } else { 14. };
+        let size = if compact { 13. } else { 14. };
         let mut item = col().flex_none().gap(px(3.)).child(
             row()
                 .justify_between()
@@ -269,7 +271,7 @@ fn group(
         );
         if let Some(f) = fraction {
             item = item.child(div().h(px(4.)).bg(rgb(LINE)).when(f > 0., |d| {
-                d.child(div().h_full().w(relative(f)).bg(gradient(0x554bff, RED)))
+                d.child(div().h_full().w(relative(f)).bg(accent_gradient()))
             }));
         }
         list = list.child(item);
@@ -304,7 +306,7 @@ impl Desktop {
         let compact = w < 1000. || h < 780.;
         let board_w = (w * 0.365).min(560.);
         let small = w < 920.;
-        let gap = if compact { 21. } else { 38. };
+        let gap = if compact { 20. } else { 28. };
         let size = (h * 0.38).min(board_w - 6.).clamp(195., 400.);
         let cpu = d.sample.as_ref().map_or("正在读取 CPU", |s| &s.cpu_model);
         let memory = d.sample.as_ref().map_or(String::new(), |s| {
@@ -316,7 +318,7 @@ impl Desktop {
         let bios = d
             .system()
             .and_then(|s| s.bios.as_ref())
-            .map_or(String::new(), |v| format!("  ·  BIOS {v}"));
+            .map_or(String::new(), |v| format!(" · BIOS {v}"));
         let board = col()
             .items_center()
             .justify_center()
@@ -326,7 +328,7 @@ impl Desktop {
             .child(self.board_art(size))
             .child(bold(
                 d.board_name().to_owned(),
-                if compact { 18. } else { 21. },
+                if compact { 16. } else { 18. },
             ))
             .child(label(cpu.to_owned(), 14., MUTED))
             .child(label(format!("{memory}{bios}"), 13., MUTED));
@@ -389,7 +391,7 @@ impl Desktop {
                     .border_1()
                     .border_color(rgb(LINE))
                     .bg(rgb(0x18181a))
-                    .h(px(117.))
+                    .h(px(96.))
                     .justify_around()
                     .px(px(8.))
                     .child(self.mini_keyboard(if small { 79. } else { 134. }))
@@ -426,7 +428,7 @@ impl Desktop {
         let mut page = col().gap(px(gap)).child(
             row()
                 .justify_between()
-                .child(bold("控制面板", 29.))
+                .child(page_title("控制面板"))
                 .child(self.board_controls(cx, true)),
         );
         if w < 850. {

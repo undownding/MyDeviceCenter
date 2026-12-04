@@ -1,10 +1,12 @@
 use super::*;
+use crate::service::Setup;
 use async_channel::Sender;
 use mdc_service::{
     State,
     lighting::{Command, Effect, Status, Targets},
 };
 use std::sync::mpsc;
+use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
 use mdc_core::{Monitor, Snapshot, board, probe};
 use std::{
@@ -17,8 +19,49 @@ use std::{
 };
 
 enum Action {
-    Setup(bool),
+    Setup(Setup),
     Lights(Command),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoConnect {
+    Ready,
+    Attempted(u32),
+    Paused,
+}
+
+impl AutoConnect {
+    // Polling must not restart a manually stopped session or loop on a broken board reader.
+    fn should_connect(&mut self, state: State) -> bool {
+        match state {
+            _ if *self == Self::Paused => false,
+            State::Missing | State::Stopped => {
+                *self = Self::Ready;
+                false
+            }
+            State::Pending => false,
+            State::Running(pid) => *self != Self::Attempted(pid),
+        }
+    }
+}
+
+impl Setup {
+    fn available(self, state: Option<State>) -> bool {
+        matches!(
+            (self, state),
+            (Self::Install, Some(State::Missing))
+                | (Self::Start, Some(State::Stopped))
+                | (Self::Uninstall, Some(State::Stopped | State::Running(_)))
+        )
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Install => "安装服务",
+            Self::Start => "启动服务",
+            Self::Uninstall => "移除服务",
+        }
+    }
 }
 
 enum Event {
@@ -26,6 +69,7 @@ enum Event {
     Probe(Box<probe::Report>),
     Error(String),
     Board(Box<board::Report>, mpsc::SyncSender<board::FanCommand>),
+    BoardBusy,
     Stopped(String),
     Service(std::io::Result<State>),
     Setup(std::io::Result<()>),
@@ -43,10 +87,13 @@ pub struct Telemetry {
     pub lighting_note: String,
     pub lighting_running: bool,
     service: Option<State>,
-    setup_pending: bool,
+    setup_pending: Option<Setup>,
+    setup_error: Option<String>,
+    auto_connect: AutoConnect,
     actions: mpsc::SyncSender<Action>,
     active: Arc<AtomicBool>,
     pending: bool,
+    waiting_for_board: bool,
     tx: Sender<Event>,
 }
 
@@ -61,13 +108,9 @@ fn service_loop(requests: mpsc::Receiver<Action>, events: Sender<Event>) {
     let mut next = Duration::ZERO;
     loop {
         let command = match requests.recv_timeout(next) {
-            Ok(Action::Setup(install)) => {
-                let result = crate::service::setup(install);
-                if events
-                    .send_blocking(Event::Service(mdc_service::state()))
-                    .is_err()
-                    || events.send_blocking(Event::Setup(result)).is_err()
-                {
+            Ok(Action::Setup(action)) => {
+                let result = crate::service::setup(action);
+                if events.send_blocking(Event::Setup(result)).is_err() {
                     break;
                 }
                 next = Duration::ZERO;
@@ -107,7 +150,6 @@ fn clock() -> String {
 impl Telemetry {
     pub fn start(cx: &mut Context<Desktop>, smoke: bool) -> Self {
         let (tx, rx) = async_channel::bounded(16);
-        let service = mdc_service::state().ok();
         let (actions, requests) = mpsc::sync_channel(1);
         if !smoke {
             let events = tx.clone();
@@ -165,14 +207,19 @@ impl Telemetry {
                             Event::Error(err) => d.error = Some(err),
                             Event::Board(b, reply) => {
                                 if d.active.load(Ordering::Acquire) {
+                                    d.waiting_for_board = false;
                                     d.board = Some(b);
                                     let _ = reply.send(ui.fan.request(d));
                                 }
                             }
+                            Event::BoardBusy => d.waiting_for_board = true,
                             Event::Stopped(note) => {
-                                let expected = !d.active.load(Ordering::Acquire);
+                                let expected = !d.active.load(Ordering::Acquire)
+                                    || d.setup_pending == Some(Setup::Uninstall)
+                                    || d.service == Some(State::Missing);
                                 ui.fan.release();
                                 d.pending = false;
+                                d.waiting_for_board = false;
                                 d.active.store(false, Ordering::Release);
                                 d.note = if expected {
                                     String::new()
@@ -189,11 +236,22 @@ impl Telemetry {
                             }
                             Event::Service(state) => {
                                 match state {
-                                    Ok(state) => d.service = Some(state),
+                                    Ok(state) => {
+                                        d.service = Some(state);
+                                        if d.auto_connect.should_connect(state)
+                                            && !d.pending
+                                            && d.setup_pending.is_none()
+                                        {
+                                            d.connect();
+                                        }
+                                    }
                                     Err(e) => {
                                         d.service = None;
                                         d.note = format!("无法查询服务。{e}");
                                     }
+                                }
+                                if !Setup::Uninstall.available(d.service) {
+                                    ui.confirm_remove = false;
                                 }
                                 if !d.service_running() {
                                     d.lighting_running = false;
@@ -201,11 +259,20 @@ impl Telemetry {
                                 }
                             }
                             Event::Setup(result) => {
-                                d.setup_pending = false;
+                                let action = d.setup_pending.take().expect("setup in progress");
                                 match result {
-                                    Ok(()) if d.service_running() => d.note.clear(),
-                                    Ok(()) => d.note = "正在等待服务启动".into(),
-                                    Err(e) => d.note = format!("服务未就绪。{e}"),
+                                    Ok(()) => {
+                                        d.note.clear();
+                                        d.auto_connect = AutoConnect::Ready;
+                                        if action == Setup::Uninstall {
+                                            d.service = Some(State::Missing);
+                                            d.active.store(false, Ordering::Release);
+                                            ui.fan.release();
+                                        }
+                                    }
+                                    Err(e) => {
+                                        d.setup_error = Some(format!("{}失败。{e}", action.label()))
+                                    }
                                 }
                             }
                             Event::Lights(result) => match result {
@@ -243,11 +310,14 @@ impl Telemetry {
             note: String::new(),
             lighting_note: String::new(),
             lighting_running: false,
-            service,
-            setup_pending: false,
+            service: None,
+            setup_pending: None,
+            setup_error: None,
+            auto_connect: AutoConnect::Ready,
             actions,
             active: Default::default(),
             pending: false,
+            waiting_for_board: false,
             tx,
         }
     }
@@ -255,17 +325,22 @@ impl Telemetry {
         matches!(self.service, Some(State::Running(_)))
     }
 
-    fn setup(&mut self) {
-        if !self.setup_pending && matches!(self.service, Some(State::Missing | State::Stopped)) {
-            self.setup_pending = self
-                .actions
-                .try_send(Action::Setup(self.service == Some(State::Missing)))
-                .is_ok();
-            self.note.clear();
+    fn setup(&mut self, action: Setup) {
+        if self.setup_pending.is_some() || !action.available(self.service) {
+            return;
+        }
+        if self.actions.try_send(Action::Setup(action)).is_ok() {
+            self.setup_pending = Some(action);
+            self.setup_error = None;
+        } else {
+            self.setup_error = Some("服务忙，请稍后重试。".into());
         }
     }
 
     pub fn apply_lighting(&mut self, targets: Targets, effect: Effect) {
+        if self.setup_pending.is_some() {
+            return;
+        }
         let command = if self.lighting_running {
             Command::Stop
         } else if targets.memory || targets.strips || targets.keyboard {
@@ -332,6 +407,7 @@ impl Telemetry {
             (false, _, _) if self.note.is_empty() => "基础监控",
             (false, _, _) => "主板未连接",
             (true, false, _) => "正在停止",
+            (true, true, None) if self.waiting_for_board => "主板监控占用中，等待连接",
             (true, true, None) => "正在连接主板",
             (_, _, Some(_))
                 if self.sensors().is_some_and(|s| {
@@ -345,14 +421,19 @@ impl Telemetry {
         }
     }
     fn service_label(&self) -> &'static str {
-        if self.setup_pending {
-            return "正在配置服务";
+        if let Some(action) = self.setup_pending {
+            return match action {
+                Setup::Install => "正在安装服务",
+                Setup::Start => "正在启动服务",
+                Setup::Uninstall => "正在移除服务",
+            };
         }
         match self.service {
             Some(State::Missing) => "服务未安装",
             Some(State::Stopped) => "服务已停止",
             Some(State::Running(_)) => "服务运行中",
             Some(State::Pending) => "服务状态切换中",
+            None if self.note.is_empty() => "正在查询服务",
             None => "无法查询服务",
         }
     }
@@ -363,25 +444,31 @@ impl Telemetry {
             self.status()
         }
     }
-    pub fn toggle(&mut self) {
-        if self.pending {
-            self.active.store(false, Ordering::Release);
+    fn connect(&mut self) {
+        let Some(State::Running(pid)) = self.service else {
             return;
-        }
-        if !self.service_running() {
-            return;
-        }
+        };
+        self.auto_connect = AutoConnect::Attempted(pid);
         self.note.clear();
         self.pending = true;
         self.active.store(true, Ordering::Release);
         let tx = self.tx.clone();
         let active = self.active.clone();
         thread::spawn(move || {
-            let result = mdc_service::monitor(&active, |r| {
-                let (reply, rx) = mpsc::sync_channel(1);
-                tx.send_blocking(Event::Board(Box::new(r), reply)).ok()?;
-                rx.recv_timeout(Duration::from_secs(2)).ok()
-            });
+            let result = monitor_when_free(
+                &active,
+                || {
+                    mdc_service::monitor(&active, |r| {
+                        let (reply, rx) = mpsc::sync_channel(1);
+                        tx.send_blocking(Event::Board(Box::new(r), reply)).ok()?;
+                        rx.recv_timeout(Duration::from_secs(2)).ok()
+                    })
+                },
+                || {
+                    let _ = tx.send_blocking(Event::BoardBusy);
+                    thread::sleep(Duration::from_secs(1));
+                },
+            );
             let _ = tx.send_blocking(Event::Stopped(
                 result.err().map(|e| e.to_string()).unwrap_or_default(),
             ));
@@ -389,7 +476,52 @@ impl Telemetry {
     }
 }
 
+// A previous desktop may still own the single board pipe. Never retry sensor failures.
+fn monitor_when_free(
+    active: &AtomicBool,
+    mut monitor: impl FnMut() -> std::io::Result<()>,
+    mut wait: impl FnMut(),
+) -> std::io::Result<()> {
+    while active.load(Ordering::Acquire) {
+        match monitor() {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => wait(),
+            result => return result,
+        }
+    }
+    Ok(())
+}
+
 impl Desktop {
+    pub fn remove_service_dialog(&self, cx: &mut Context<Self>) -> Div {
+        col()
+            .w(px(440.))
+            .p(px(24.))
+            .gap(px(16.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(LINE))
+            .child(bold("移除 MyDeviceCenter 服务？", 18.))
+            .child(div().text_color(rgb(MUTED)).child(
+                "将停止主板监控和灯效发送，交还风扇控制，并删除已安装的服务文件。桌面程序和自定义色板会保留。",
+            ))
+            .child(
+                row()
+                    .justify_end()
+                    .gap(px(12.))
+                    .child(btn("取消", cx, |s| s.confirm_remove = false))
+                    .child(
+                        btn("确认移除", cx, |s| {
+                            s.confirm_remove = false;
+                            if !s.smoke {
+                                s.data.setup(Setup::Uninstall);
+                            }
+                        })
+                        .bg(rgb(0xb4142b))
+                        .border_color(rgb(RED)),
+                    ),
+            )
+    }
+
     pub fn settings_panel(&self, cx: &mut Context<Self>) -> Div {
         let d = &self.data;
         let gpu = d.gpu();
@@ -424,7 +556,7 @@ impl Desktop {
             .child(
                 row()
                     .justify_between()
-                    .child(bold("监控与服务", 29.))
+                    .child(page_title("监控与服务"))
                     .child(link("返回控制面板", cx, |s| s.page = Page::Home)),
             )
             .child(heading("MyDeviceCenter 服务"))
@@ -436,67 +568,46 @@ impl Desktop {
                     .bg(rgb(PANEL))
                     .child(
                         col()
+                            .flex_1()
+                            .min_w_0()
                             .gap(px(7.))
                             .child(bold(d.service_label(), 16.))
-                            .child(label(
-                                if d.service_running() {
-                                    "断开后停止主板采集并交还风扇控制，已应用的灯效继续运行。"
+                            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(
+                                if d.waiting_for_board {
+                                    "另一个窗口正在使用主板监控。通道释放后将自动连接。"
+                                } else if d.service_running() {
+                                    "桌面启动时自动连接。停止监控会交还风扇控制，灯效可继续运行。"
                                 } else {
-                                    "安装或启动服务需管理员确认。服务随系统启动，连接后才采集主板读数。"
+                                    "安装或启动服务需管理员确认。服务就绪后自动连接主板监控。"
                                 },
-                                13.,
-                                MUTED,
                             )),
                     )
                     .child(self.board_controls(cx, false)),
-            )
-            .child(
+            );
+        if d.setup_pending.is_none() && Setup::Uninstall.available(d.service) {
+            panel = panel.child(
                 row()
                     .justify_between()
                     .gap(px(18.))
-                    .p(px(22.))
+                    .px(px(22.))
+                    .py(px(16.))
                     .bg(rgb(PANEL))
+                    .child(label(
+                        "移除后仅保留基础监控，可随时重新安装服务。",
+                        13.,
+                        MUTED,
+                    ))
                     .child(
-                        col()
-                            .gap(px(7.))
-                            .child(bold("启动时自动连接主板监控", 16.))
-                            .child(label(
-                                "仅连接已运行的服务，不会自动安装服务或应用风扇与灯效设置。",
-                                13.,
-                                MUTED,
-                            )),
-                    )
-                    .child(
-                        tap("auto-connect", cx, |s| s.config.toggle())
-                            .gap(px(12.))
-                            .p(px(7.))
-                            .child(label(
-                                if self.config.auto {
-                                    "已开启"
-                                } else {
-                                    "已关闭"
-                                },
-                                14.,
-                                TEXT,
-                            ))
-                            .child(
-                                row()
-                                    .w(px(46.))
-                                    .h(px(24.))
-                                    .px(px(3.))
-                                    .rounded_full()
-                                    .bg(rgb(if self.config.auto { 0x008786 } else { 0x505057 }))
-                                    .when(self.config.auto, |d| d.justify_end())
-                                    .child(div().size(px(18.)).rounded_full().bg(rgb(TEXT))),
-                            ),
+                        btn(Setup::Uninstall.label(), cx, |s| s.confirm_remove = true)
+                            .border_color(rgb(RED))
+                            .text_color(rgb(RED_LIGHT)),
                     ),
             );
-        if let Some(warn) = &self.config.warning {
-            panel = panel.child(div().text_color(rgb(0xffb55c)).child(warn.clone()));
         }
         if let Some(note) = d
-            .error
+            .setup_error
             .as_deref()
+            .or(d.error.as_deref())
             .or_else(|| d.board.as_ref()?.sensors.as_ref().err().map(String::as_str))
             .or_else(|| {
                 d.board
@@ -535,21 +646,21 @@ impl Desktop {
 
     pub fn board_controls(&self, cx: &mut Context<Self>, wide: bool) -> Div {
         let d = &self.data;
+        if d.setup_pending.is_some() {
+            return row().child(label("请稍候…", 13., MUTED));
+        }
         if !d.pending && !d.service_running() {
-            if d.setup_pending || !matches!(d.service, Some(State::Missing | State::Stopped)) {
-                return row().child(link(d.service_label(), cx, |s| s.page = Page::Settings));
-            }
-            let action = if d.service == Some(State::Missing) {
-                "安装服务"
-            } else {
-                "启动服务"
+            let action = match d.service {
+                Some(State::Missing) => Setup::Install,
+                Some(State::Stopped) => Setup::Start,
+                _ => return row().child(link(d.service_label(), cx, |s| s.page = Page::Settings)),
             };
             return row().child(
-                btn(action, cx, |s| {
+                btn(action.label(), cx, move |s| {
                     if s.page != Page::Settings {
                         s.page = Page::Settings;
                     } else if !s.smoke {
-                        s.data.setup();
+                        s.data.setup(action);
                     }
                 })
                 .bg(rgb(0xb4142b))
@@ -557,7 +668,9 @@ impl Desktop {
             );
         }
         let busy = d.pending && !d.active.load(Ordering::Acquire);
-        let action = if d.pending {
+        let action = if d.waiting_for_board {
+            "取消等待"
+        } else if d.pending {
             "停止监控"
         } else if d.note.is_empty() {
             "启用主板监控"
@@ -571,13 +684,86 @@ impl Desktop {
         if !busy {
             controls = controls.child(
                 btn(action, cx, |s| {
-                    if !s.smoke {
-                        s.data.toggle()
+                    let d = &mut s.data;
+                    if s.smoke || d.setup_pending.is_some() {
+                        return;
+                    }
+                    if d.pending {
+                        d.auto_connect = AutoConnect::Paused;
+                        d.active.store(false, Ordering::Release);
+                    } else {
+                        d.connect();
                     }
                 })
                 .when(!d.pending, |d| d.bg(rgb(0xb4142b)).border_color(rgb(RED))),
             );
         }
         controls
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_board_retries_until_free_or_cancelled() {
+        let active = AtomicBool::new(true);
+        let busy = || Err(std::io::Error::from_raw_os_error(ERROR_PIPE_BUSY as i32));
+        let mut replies = [busy(), Ok(())].into_iter();
+        monitor_when_free(&active, || replies.next().unwrap(), || {}).unwrap();
+        assert_eq!(replies.len(), 0);
+        assert!(
+            monitor_when_free(
+                &active,
+                || Err(std::io::Error::other("sensor error")),
+                || panic!()
+            )
+            .is_err()
+        );
+        monitor_when_free(&active, busy, || active.store(false, Ordering::Release)).unwrap();
+        monitor_when_free(&active, || panic!(), || panic!()).unwrap();
+    }
+
+    #[test]
+    fn connect_when_ready_once_per_service_process() {
+        let mut auto = AutoConnect::Ready;
+        assert!(auto.should_connect(State::Running(10)));
+        for state in [State::Missing, State::Stopped, State::Pending] {
+            assert!(!auto.should_connect(state));
+        }
+        assert!(auto.should_connect(State::Running(10)));
+        auto = AutoConnect::Attempted(10);
+        assert!(!auto.should_connect(State::Running(10)));
+        assert!(auto.should_connect(State::Running(11)));
+        assert!(!auto.should_connect(State::Stopped));
+        assert!(auto.should_connect(State::Running(10)));
+    }
+
+    #[test]
+    fn manual_stop_survives_polling_and_service_restart() {
+        let mut auto = AutoConnect::Paused;
+        for state in [
+            State::Running(10),
+            State::Stopped,
+            State::Pending,
+            State::Running(11),
+        ] {
+            assert!(!auto.should_connect(state));
+        }
+    }
+
+    #[test]
+    fn only_installed_stable_services_can_be_removed() {
+        for state in [None, Some(State::Pending), Some(State::Missing)] {
+            assert!(!Setup::Uninstall.available(state));
+        }
+        for state in [State::Stopped, State::Running(10)] {
+            assert!(Setup::Uninstall.available(Some(state)));
+            assert!(!Setup::Install.available(Some(state)));
+        }
+        assert!(Setup::Install.available(Some(State::Missing)));
+        assert!(Setup::Start.available(Some(State::Stopped)));
+        assert!(!Setup::Start.available(Some(State::Running(10))));
     }
 }
