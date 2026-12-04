@@ -1,0 +1,101 @@
+#color-picker {
+  --cp-panel: #101011;
+  color: var(--text);
+  background: var(--cp-panel);
+  border: 1px solid #747477;
+  border-radius: .35em;
+  box-shadow: 0 18px 42px #000a, 0 0 0 1px #27272b;
+  width: 30.3em;
+  max-width: calc(100vw - 22px);
+  max-height: calc(100vh - 22px);
+  padding: 0;
+  font: clamp(12px, min(2.33vh, 3.06vw), 20px)/1.35 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+#color-picker::backdrop { background: #0002; }
+#color-picker button, #color-picker input { border-radius: .24em; }
+#color-picker button:disabled { color: #49494a; }
+#color-picker :is(button:not(:disabled), input):hover { border-color: var(--cyan); }
+#color-picker button:enabled:hover { color: var(--cyan); }
+#color-picker :focus-visible { outline: 1px solid var(--cyan); outline-offset: 2px; }
+#color-picker #cp-title {
+  outline: none;
+  font: inherit;
+  display: flex;
+  align-items: center;
+  height: 2.25em;
+  padding: 0 1.2em;
+  cursor: move;
+  touch-action: none;
+}
+#color-picker .cp-editor {
+  padding: 1.4em 2.55em 2.5em;
+  display: grid;
+  grid-template-columns: 16em 7.25em;
+  gap: 1.8em;
+}
+#color-picker .cp-wheel { position: relative; height: 16em; }
+#color-picker .cp-ring,
+#color-picker .cp-sv { position: absolute; inset: 0; margin: auto; touch-action: none; cursor: crosshair; }
+#color-picker .cp-ring {
+  border-radius: 50%;
+  background: conic-gradient(red, yellow, lime, cyan, blue, magenta, red);
+}
+#color-picker .cp-ring::before { content: ''; position: absolute; inset: 9%; border-radius: inherit; background: var(--cp-panel); }
+#color-picker .cp-arm { position: absolute; inset: 0; transform: rotate(calc(var(--cp-hue) * 1deg)); pointer-events: none; }
+#color-picker .cp-arm svg { display: block; margin: -.55em auto; width: 1.2em; filter: drop-shadow(0 1px 1px #0009); }
+#color-picker .cp-sv {
+  width: 8.3em;
+  height: 8.3em;
+  border-radius: .24em;
+  background: linear-gradient(transparent, black), linear-gradient(90deg, white, hsl(var(--cp-hue) 100% 50%));
+}
+#color-picker .cp-sv i {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  width: .94em;
+  height: .94em;
+  border: 1.5px solid #f3f3f3;
+  box-shadow: 0 0 2px #0009, inset 0 0 2px #0009;
+  border-radius: 50%;
+}
+#color-picker .cp-fields { display: flex; flex-direction: column; justify-content: space-between; padding-top: 1.65em; }
+#color-picker .cp-fields label, #color-picker .cp-preview { display: flex; align-items: center; justify-content: space-between; }
+#color-picker .cp-preview { margin-bottom: .65em; }
+#color-picker .cp-preview span {
+  width: 5.25em;
+  height: 2em;
+  border: 1px solid #c8c8cc;
+  border-radius: .23em;
+  background: var(--cp-color);
+  box-shadow: inset 0 0 0 .34em var(--cp-panel);
+}
+#color-picker .cp-add { width: 1em; font: 300 1.85em/1 "Segoe UI", sans-serif; }
+#color-picker input {
+  width: 5.2em;
+  height: 2em;
+  padding: 0;
+  text-align: center;
+  color: #f4f4f5;
+  border: 1px solid #656566;
+  background: transparent;
+}
+#color-picker input::-webkit-inner-spin-button { appearance: none; }
+#color-picker input[aria-invalid] { border-color: var(--red); }
+#color-picker label:has(#cp-hex) { font-size: .82em; }
+#color-picker #cp-hex { width: 6.34em; height: 2.44em; text-transform: uppercase; }
+#color-picker .cp-bottom { background: #1b1b1c; padding: .9em 2.65em 2.5em; }
+#color-picker h3 { font-size: .9em; font-weight: 400; }
+#color-picker .cp-standard, #color-picker .cp-custom { display: flex; justify-content: space-between; margin-top: .69em; }
+#color-picker .cp-standard { padding-bottom: 1.25em; border-bottom: 1px solid #343435; }
+#color-picker .cp-standard button, #color-picker .cp-custom button { width: 2em; height: 2em; border: 1px solid #bcbcc0; }
+#color-picker .cp-custom button[aria-pressed="true"] { border-color: var(--cyan); box-shadow: 0 0 0 1px var(--cyan); }
+#color-picker :is(.cp-standard, .cp-custom) i { width: 1.26em; height: 1.26em; }
+#color-picker .cp-custom-heading { display: flex; align-items: center; margin-top: 1.3em; gap: 1em; }
+#color-picker .cp-custom-heading h3 { margin-right: auto; }
+#color-picker .cp-custom-heading button { padding: .1em .24em; }
+#color-picker .cp-custom-heading svg { width: 1.2em; height: 1.2em; fill: none; stroke: currentColor; stroke-width: 1.3; }
+#color-picker .cp-actions { display: flex; justify-content: flex-end; gap: 2.25em; margin-top: 1.25em; }
+#color-picker .cp-actions button { border: 1px solid #a7a7aa; background: #161617; width: 8.2em; height: 2em; }

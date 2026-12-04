@@ -1,0 +1,27 @@
+# Cargo, local installers and release bundles
+target/
+/dist/
+*.pdb
+*.dmp
+*.log
+
+# Machine-local captures and vendor artwork
+/design/assets/board.png
+/design/previews/
+/docs/rust-gpui-armoury-like-技术指南.md
+/docs/assets/architecture.png
+/diagnostics/
+/board-uac-*.json
+
+# Local configuration and editor state
+.env
+.env.*
+!.env.example
+/.idea/
+/.vscode/
+/.vs/
+*.rs.bk
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store

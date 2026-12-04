@@ -1,0 +1,66 @@
+# MyDeviceCenter 原生桌面
+
+Windows 桌面入口是 `mdc-desktop`。GPUI 0.2.2 负责绘制整个窗口，包含顶部标题与状态栏、导航、页面和弹层。本文记录迁移决策、运行方式和验收标准，末尾的检查表供每次发布时执行。
+
+## 构建与运行
+
+在 Windows 上安装支持 Rust 2024 edition 的工具链和对应的链接器。在工作区根目录打开 PowerShell，执行以下命令。工作区默认成员是 CLI，因此单独运行 `cargo run` 会进入命令行程序。
+
+```powershell
+.\scripts\build-desktop.ps1 -Release
+.\target\release\mdc-desktop.exe
+```
+
+去掉 `-Release` 可构建调试版。若设置了自定义 Cargo 输出目录，以脚本打印的 EXE 路径为准。Release 构建需要 Windows SDK 的 `fxc.exe` 编译 GPUI 着色器。可以将 `GPUI_FXC_PATH` 指向编译器文件。未指定时，构建脚本会先检查工作区的 `target/tools/fxc/fxc.exe`，再交由 GPUI 查找。
+
+| 文件（相对便携包根目录） | 用途 |
+| --- | --- |
+| `mdc-desktop.exe` | 启动原生界面和基础监控。运行时无需 WebView2、`WebView2Loader.dll` 或前端开发服务器。 |
+| `target/LibreHardwareMonitor-0.9.6.zip` | 可选的主板监控依赖。在源码工作区执行 `.\scripts\fetch-lhm.ps1` 下载并校验，保留 ZIP 原样。这个脚本不会安装 PawnIO。 |
+| `design/assets/board.png` | 可选的本机主板线框图。缺图时使用内置矢量图。在装有 Armoury Crate 的本机可通过 `.\scripts\prepare-board.ps1` 准备该图，未经授权不随对外发布包分发。 |
+
+在工作区运行时，程序也会从工作区根目录查找上述可选文件。验证便携包时应解压到工作区外的空目录，避免误用开发机已有的资源。
+
+## 从 WebView2 迁移到 GPUI
+
+旧版由 GPUI 创建外层窗口，Wry 在子窗口中承载 WebView2。GPUI 的顶层合成画面曾遮住子窗口，导致页面能收到数据，用户看到的却是黑屏。原生版移除这层嵌套，桌面进程内的交互、布局和绘制统一由 Rust 与 GPUI 处理。旧版为此设置的 `GPUI_DISABLE_DIRECT_COMPOSITION` 不再是启动条件。
+
+- **顶部单行栏** 使用 `TitlebarOptions.appears_transparent` 为自绘标题栏留出空间。产品标识、CPU / GPU / 内存使用率、采集时间、预览提示和窗口按钮共用一行。通过 `WindowControlArea` 区分拖动区与最小化、最大化或还原、关闭区域，避免拖动窗口时触发按钮。
+- **页面与弹层** 由 GPUI 元素绘制。导航、风扇模式、灯效、颜色和键盘预览等交互使用 Rust 内存状态。设计稿中的 HTML、CSS 和 JavaScript 保留在 `design/` 作视觉对照，桌面端无需加载这些文件。
+- **资源** 通过 GPUI 资源接口提供图标。主板图作为可选文件读取，缺失时依然能够进入控制面板。
+
+## 采集与权限
+
+采集任务在后台运行，通过 `async_channel` 把 Rust 类型传入界面。界面接收结果后更新状态并请求重绘，无需向网页注入脚本。
+
+| 来源 | 传给界面的类型 | 主要信息 |
+| --- | --- | --- |
+| `mdc_core::Monitor::snapshot` | `Snapshot` | CPU、内存、磁盘和 NVIDIA 显卡的读数 |
+| `mdc_core::probe::run` | `probe::Report` | 主板、BIOS、内存速率、PawnIO 状态、ASUS 接口及 Aura 和 CHERRY HID 枚举结果 |
+| 可选的主板采集进程 | `board::Report` | 风扇策略、CPU 包温、主板温度、转速及电压，以实际可读通道为准 |
+
+主窗口按 `asInvoker` 启动。用户启用主板监控时，程序通过 UAC 单独启动同一 EXE 的 `--board-worker` 模式。该进程通过本机单向命名管道逐行发送 JSON 报告，桌面端将其反序列化为 `board::Report`。管道只传采集结果。基础监控无需这个进程，取消授权后应能继续使用。
+
+**硬件边界**　当前只读取硬件信息。风扇曲线和模式、Aura 灯光、CHERRY MX 1.1 TKL 键盘配色均用于本地预览。枚举到 HID 接口只能说明设备可见，预览变化也不能证明设备已收到设置。读数缺失与测得零值要分别展示，例如停转时的 `0 RPM` 有别于通道不可用时的 `—`。
+
+## 发布前验收
+
+先运行自动检查。Windows 图形程序可能在命令行中立即返回，因此使用 `Start-Process -Wait` 获取冒烟测试的实际退出码。
+
+```powershell
+cargo fmt --all -- --check
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo tree --locked -p mdc-desktop --edges normal | Select-String 'wry v|webview2-com'
+$p = Start-Process -FilePath .\target\release\mdc-desktop.exe -ArgumentList '--smoke-test' -Wait -PassThru
+if ($p.ExitCode -ne 0) { throw "桌面冒烟测试失败，退出码为 $($p.ExitCode)" }
+```
+
+依赖筛选应无匹配。冒烟测试通过后仍需观察实际窗口，尤其要检查启动画面和尺寸变化。以下项目记录预期结果，执行时按实际情况勾选。
+
+- [ ] **冷启动**　从干净目录启动 Release，确认首屏出现导航、主板图和监控内容，只有一行顶栏。等待多次采样，观察数据刷新且界面可交互。
+- [ ] **窗口控制**　拖动标题栏空白处，双击最大化、还原，再分别测试最小化、恢复和窗口按钮。缩小窗口及跨不同缩放比例的显示器移动时检查内容与按钮命中位置。有条件时覆盖 100%、125% 和 150% 缩放。
+- [ ] **页面切换**　折叠和展开侧栏，依次进入风扇、灯效、CHERRY 键盘和采集设置，再回到控制面板。打开颜色选择器，选色后按 Esc 检查原色保留，再次选色并按 Enter 检查预览变化。切页和数据刷新时不得出现黑屏或遮挡。
+- [ ] **缺少资源**　只带 EXE 启动，核对矢量主板图与基础监控。缺少主板包时，主板采集失败不得导致主窗口退出。
+- [ ] **授权与读数**　取消主板监控的 UAC 请求，观察基础读数继续刷新。有授权和对应硬件时再验证主板读数，检查缺失值与零值的显示。可在工作区用 `cargo run -p mdc-cli -- snapshot 2` 和 `cargo run -p mdc-cli -- probe` 交叉核对型号、接口和单位。
+- [ ] **退出**　通过自绘关闭按钮退出，确认窗口和本次启动的主板采集进程均结束，再次启动仍能显示首屏。

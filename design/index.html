@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MyDeviceCenter · 桌面设计预览</title>
+  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="board.css">
+  <link rel="stylesheet" href="fan.css">
+  <link rel="stylesheet" href="picker.css">
+  <link rel="stylesheet" href="cherry.css">
+</head>
+<body>
+  <header class="titlebar">
+    <svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true">
+      <path fill="#ff2439" d="M2 6 16 1l14 5-5 5-9-3-8 3 6 4v8L2 14Z"/>
+      <path fill="#e9edf1" d="M30 9v12l-14 10L2 21v-4l14 8 8-6v-3l-6 4v-6Z"/>
+    </svg>
+    <b>MyDeviceCenter</b>
+    <span class="preview-tag">设计预览</span>
+    <button id="fullscreen" aria-label="切换全屏" title="切换全屏"></button>
+  </header>
+  <aside id="sidebar">
+    <button id="collapse" aria-label="折叠侧栏" title="折叠侧栏"></button>
+    <nav aria-label="主导航"></nav>
+    <button id="settings" title="采集设置"></button>
+  </aside>
+  <main><section id="screen"></section></main>
+  <dialog id="preferences">
+    <form method="dialog"><button aria-label="关闭" class="close-dialog">×</button></form>
+    <h2>采集设置</h2>
+    <p>选择预览使用的快照。切换不会请求 Windows 权限。</p>
+    <label><input type="radio" name="sample" value="admin" checked> 管理员快照 <small>含 CPU 包温、主板和风扇读数</small></label>
+    <label><input type="radio" name="sample" value="normal"> 普通权限快照 <small>仅显示系统与 NVIDIA 数据</small></label>
+    <form method="dialog"><button class="action">完成</button></form>
+  </dialog>
+  <script src="art.js"></script>
+  <script src="fan.js"></script>
+  <script src="picker.js"></script>
+  <script src="cherry.js"></script>
+  <script src="app.js"></script>
+  <script src="live.js"></script>
+</body>
+</html>
