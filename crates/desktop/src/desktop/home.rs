@@ -252,6 +252,7 @@ fn metrics(
             fans.push(plain("GPU Fan", fallback(|g| g.fan_0_rpm), "RPM"));
         }
     }
+    fans.sort_by_key(|m| fan::display_order(&m.0));
     for prefix in ["P-Core", "E-Core"] {
         if let Some(max) = clocks()
             .filter(|c| c.name.starts_with(prefix))
@@ -618,13 +619,13 @@ mod tests {
         let [_, _, _, fans, _] = metrics(None, Some(&sensors), None);
         assert_eq!(
             fans.iter()
-                .take(3)
                 .map(|m| (m.0.as_str(), m.1.as_str()))
                 .collect::<Vec<_>>(),
             [
                 ("CPU Fan", "941 RPM"),
-                ("Chassis Fan 1", "753 RPM"),
-                ("CPU Optional Fan", "0 RPM")
+                ("CPU Optional Fan", "0 RPM"),
+                ("GPU Fan", "—"),
+                ("Chassis Fan 1", "753 RPM")
             ]
         );
         assert_eq!(sensors.controls, [0, 1]);

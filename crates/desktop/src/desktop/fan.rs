@@ -15,6 +15,32 @@ const PRESETS: [[u8; 8]; 4] = [
     [100; 8],
 ];
 type Curve = [(u8, u8); 8];
+
+// Both views keep the original order of other devices (including multiple GPUs).
+pub(super) fn display_order(name: &str) -> (u8, u32) {
+    match name {
+        "CPU Fan" => (0, 0),
+        "CPU Optional Fan" => (1, 0),
+        "AIO Pump" => (2, 0),
+        _ => match name.strip_prefix("Chassis Fan ") {
+            Some(n) => (4, n.trim_start_matches('#').parse().unwrap_or(u32::MAX)),
+            None => (3, 0),
+        },
+    }
+}
+
+fn channel_rows(
+    headers: Option<&mdc_core::board::FanHeaders>,
+    label: impl Fn(usize) -> String,
+) -> Vec<(usize, String)> {
+    let mut rows: Vec<_> = (0..7)
+        .filter(|&i| headers.is_none_or(|h| h[i].is_some()))
+        .map(|i| (i, label(i)))
+        .collect();
+    rows.sort_by_key(|(_, name)| display_order(name));
+    rows
+}
+
 fn preset(mode: usize) -> Curve {
     std::array::from_fn(|i| (TEMPS[i], PRESETS[mode][i]))
 }
@@ -40,6 +66,7 @@ impl Default for Channel {
 pub struct Fans {
     channels: [Channel; 7],
     selected: usize,
+    auto_select: bool,
     node: usize,
     mode: usize,
     live: Option<(usize, Channel)>,
@@ -50,6 +77,7 @@ impl Default for Fans {
         Self {
             channels: [Channel::default(); 7],
             selected: 0,
+            auto_select: true,
             node: 3,
             mode: 1,
             live: None,
@@ -63,6 +91,7 @@ impl Fans {
         self.live = None;
     }
     fn apply(&mut self) {
+        self.auto_select = false;
         self.live = Some((self.selected, self.channel()));
         self.fault = false;
     }
@@ -99,6 +128,7 @@ impl Fans {
         c
     }
     fn edit(&mut self) -> &mut Channel {
+        self.auto_select = false;
         if self.mode < 4 {
             for c in &mut self.channels {
                 c.points = preset(self.mode);
@@ -297,9 +327,12 @@ impl Desktop {
     }
     pub fn fans(&mut self, w: f32, h: f32, cx: &mut Context<Self>) -> Div {
         let headers = self.data.fan_headers();
-        // A probe can finish after the user has selected a generic preview slot.
-        if headers.is_some_and(|h| h[self.fan.selected].is_none()) {
-            self.fan.selected = 0;
+        let rows = channel_rows(headers, |i| self.data.fan_label(i));
+        // Keep the physical selection across refreshes, even if the list reorders.
+        if (self.fan.auto_select || !rows.iter().any(|(i, _)| *i == self.fan.selected))
+            && let Some((first, _)) = rows.first()
+        {
+            self.fan.selected = *first;
         }
         let f = &self.fan;
         let c = f.channel();
@@ -317,38 +350,38 @@ impl Desktop {
                     .child(heading("风扇通道"))
                     .child(label("RPM", 12., DIM)),
             );
-        for i in 0..7 {
-            if headers.is_some_and(|h| h[i].is_none()) {
-                continue;
-            }
+        for (i, name) in rows {
             let active = f.selected == i;
             channels = channels.child(
-                tap(("fan", i), cx, move |s| s.fan.selected = i)
-                    .gap(px(if compact { 5. } else { 8. }))
-                    .px(px(if compact { 6. } else { 10. }))
-                    .h(px(if compact { 34. } else { 38. }))
-                    .border_l_2()
-                    .border_color(transparent_black())
-                    .when(active, |d| d.bg(rgb(0x302026)).border_color(rgb(RED)))
-                    .child(icon("fan", 16., if active { RED } else { DIM }))
-                    .child(
-                        label(
-                            self.data.fan_label(i),
-                            if compact { 13. } else { 14. },
-                            if active { TEXT } else { MUTED },
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
+                tap(("fan", i), cx, move |s| {
+                    s.fan.selected = i;
+                    s.fan.auto_select = false;
+                })
+                .gap(px(if compact { 5. } else { 8. }))
+                .px(px(if compact { 6. } else { 10. }))
+                .h(px(if compact { 34. } else { 38. }))
+                .border_l_2()
+                .border_color(transparent_black())
+                .when(active, |d| d.bg(rgb(0x302026)).border_color(rgb(RED)))
+                .child(icon("fan", 16., if active { RED } else { DIM }))
+                .child(
+                    label(
+                        name,
+                        if compact { 13. } else { 14. },
+                        if active { TEXT } else { MUTED },
                     )
-                    .child(
-                        label(
-                            self.data.rpm(i).map_or("—".into(), |r| format!("{r:.0}")),
-                            14.,
-                            TEXT,
-                        )
-                        .flex_none(),
-                    ),
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+                )
+                .child(
+                    label(
+                        self.data.rpm(i).map_or("—".into(), |r| format!("{r:.0}")),
+                        14.,
+                        TEXT,
+                    )
+                    .flex_none(),
+                ),
             );
         }
         let node = f.node;
@@ -556,6 +589,34 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sorted_rows_keep_physical_indices_and_skip_the_unused_header() {
+        let headers = mdc_core::board::fan_headers("TX GAMING B860M WIFI").unwrap();
+        let rows = channel_rows(Some(headers), |i| headers[i].unwrap().to_owned());
+        assert_eq!(
+            rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            [1, 5, 6, 0, 2, 3]
+        );
+        let mut names = [
+            "Chassis Fan 10",
+            "GPU Fan",
+            "Chassis Fan 2",
+            "GPU #1 Fan",
+            "CPU Fan",
+        ];
+        names.sort_by_key(|n| display_order(n));
+        assert_eq!(
+            names,
+            [
+                "CPU Fan",
+                "GPU Fan",
+                "GPU #1 Fan",
+                "Chassis Fan 2",
+                "Chassis Fan 10"
+            ]
+        );
+    }
+
     #[test]
     fn hot_cpu_overrides_fixed_mode_and_slow_ramps() {
         let c = Channel {
