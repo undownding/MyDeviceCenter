@@ -160,7 +160,7 @@ impl Telemetry {
                             }
                         }
                         if smoke && count >= 2 && d.probe.is_some() {
-                            assert_eq!(d.metrics().iter().map(Vec::len).sum::<usize>(), 18);
+                            assert!(d.metrics().iter().all(|group| !group.is_empty()));
                             println!("Native desktop smoke test passed");
                             cx.quit();
                         }
@@ -274,11 +274,11 @@ impl Telemetry {
         }
     }
     pub fn rpm(&self, i: usize) -> Option<f32> {
-        let suffix = format!("/fan/{i}");
+        let id = format!("/lpc/nct6701d/0/fan/{i}");
         self.sensors()?
             .channels
             .iter()
-            .find(|c| c.unit == "RPM" && c.id.ends_with(&suffix))
+            .find(|c| c.unit == "RPM" && c.id == id)
             .map(|c| c.value)
     }
     pub fn status(&self) -> &'static str {
@@ -291,7 +291,12 @@ impl Telemetry {
             (false, _, _) => "主板未连接",
             (true, false, _) => "正在停止",
             (true, true, None) => "正在连接主板",
-            (_, _, Some(_)) if self.sensors().is_some_and(|s| !s.channels.is_empty()) => {
+            (_, _, Some(_))
+                if self.sensors().is_some_and(|s| {
+                    s.cpu_package_c.is_some()
+                        || s.channels.iter().any(|c| c.id.starts_with("/lpc/"))
+                }) =>
+            {
                 "主板监控中"
             }
             _ => "部分读数不可用",
@@ -493,11 +498,7 @@ impl Desktop {
                         s.data.toggle()
                     }
                 })
-                .when(!d.pending, |d| {
-                    d.bg(rgb(0xb4142b))
-                        .border_color(rgb(RED))
-                        .hover(|d| d.bg(rgb(0xd12239)))
-                }),
+                .when(!d.pending, |d| d.bg(rgb(0xb4142b)).border_color(rgb(RED))),
             );
         }
         controls

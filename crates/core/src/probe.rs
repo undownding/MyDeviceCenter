@@ -19,6 +19,7 @@ pub struct SystemInfo {
     pub board: Option<String>,
     pub bios: Option<String>,
     pub memory_mt_s: Option<u32>,
+    pub external_clock_mhz: Option<u32>,
 }
 
 fn system_info() -> WMIResult<SystemInfo> {
@@ -37,12 +38,25 @@ fn system_info() -> WMIResult<SystemInfo> {
         #[serde(rename = "ConfiguredClockSpeed")]
         speed: Option<u32>,
     }
+    #[derive(Deserialize)]
+    struct Processor {
+        #[serde(rename = "ExtClock")]
+        clock: Option<u32>,
+    }
     let wmi = WMIConnection::new()?;
+    let external_clock_mhz = wmi
+        .raw_query::<Processor>("SELECT ExtClock FROM Win32_Processor")
+        .ok()
+        .and_then(|cpus| {
+            cpus.into_iter()
+                .find_map(|cpu| cpu.clock.filter(|v| *v > 0))
+        });
     let boards: Vec<Board> = wmi.raw_query("SELECT Product FROM Win32_BaseBoard")?;
     let bios: Vec<Bios> = wmi.raw_query("SELECT SMBIOSBIOSVersion FROM Win32_BIOS")?;
     let memory: Vec<Dimm> =
         wmi.raw_query("SELECT ConfiguredClockSpeed FROM Win32_PhysicalMemory")?;
     Ok(SystemInfo {
+        external_clock_mhz,
         board: boards.into_iter().find_map(|b| b.product),
         bios: bios.into_iter().find_map(|b| b.version),
         memory_mt_s: memory

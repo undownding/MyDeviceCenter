@@ -1,4 +1,4 @@
-# Embedded by mdc-core. Only the CPU and motherboard groups are enabled.
+# Embedded by mdc-core. Only motherboard controls are eligible for fan requests.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -38,10 +38,22 @@ try {
     }
 
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-    $units = @{ Temperature = 'C'; Fan = 'RPM'; Voltage = 'V' }
+    $units = @{ Temperature = 'C'; Fan = 'RPM'; Voltage = 'V'; Clock = 'MHz'; Load = '%' }
     $computer = [LibreHardwareMonitor.Hardware.Computer]::new()
     $computer.IsCpuEnabled = $true
     $computer.IsMotherboardEnabled = $true
+    function Add-Channel($report, $chip, $sensor, $name = $sensor.Name) {
+        $unit = $units[$sensor.SensorType.ToString()]
+        $value = $sensor.Value
+        if (!$unit -or $null -eq $value -or [float]::IsNaN($value) -or [float]::IsInfinity($value)) { return }
+        $report.channels += [ordered]@{
+            chip = $chip.Name
+            id = $sensor.Identifier.ToString()
+            name = $name
+            unit = $unit
+            value = $value
+        }
+    }
     function Read-Sample {
         $report = [ordered]@{
             elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -52,12 +64,36 @@ try {
             applied = $null
             control_error = $null
         }
+        $dimm = 0
         foreach ($hardware in $computer.Hardware) {
+            if ($hardware.HardwareType -like 'Gpu*' -or $hardware.HardwareType -eq 'Memory') {
+                # Optional adapters and DIMMs may disappear independently of the board.
+                try { $hardware.Update() } catch { continue }
+                if ($hardware.HardwareType -eq 'Memory') {
+                    foreach ($s in $hardware.Sensors) {
+                        if ($s.SensorType -eq 'Temperature') {
+                            $dimm++
+                            Add-Channel $report $hardware $s "DRAM #$dimm"
+                        }
+                    }
+                } else {
+                    foreach ($s in $hardware.Sensors) {
+                        if ($s.SensorType -in 'Clock','Temperature','Fan','Voltage' -or
+                            ($s.SensorType -eq 'Load' -and $s.Name -in 'GPU Core','D3D 3D')) {
+                            Add-Channel $report $hardware $s
+                        }
+                    }
+                }
+                continue
+            }
             $hardware.Update()
             if ($hardware.HardwareType -eq 'Cpu') {
                 foreach ($s in $hardware.Sensors) {
                     if ($s.SensorType -eq 'Temperature' -and $s.Name -eq 'CPU Package') {
                         $report.cpu_package_c = $s.Value
+                    } elseif ($s.SensorType -in 'Clock','Voltage' -or
+                              ($s.SensorType -eq 'Temperature' -and $s.Name -in 'Core Average','CPU Core')) {
+                        Add-Channel $report $hardware $s
                     }
                 }
             }
@@ -73,14 +109,8 @@ try {
                         $controls[$idx] = $s.Control
                         $report.controls += $idx
                     }
-                    $unit = $units[$s.SensorType.ToString()]
-                    if (!$unit -or $null -eq $s.Value) { continue }
-                    $report.channels += [ordered]@{
-                        chip = $chip.Name
-                        id = $s.Identifier.ToString()
-                        name = $s.Name
-                        unit = $unit
-                        value = $s.Value
+                    if ($s.SensorType -in 'Temperature','Fan','Voltage','Clock') {
+                        Add-Channel $report $chip $s
                     }
                 }
             }
@@ -101,6 +131,8 @@ try {
     $reader = [IO.StreamReader]::new([Console]::OpenStandardInput())
     try {
         $computer.Open()
+        try { $computer.IsGpuEnabled = $true } catch { }
+        try { $computer.IsMemoryEnabled = $true } catch { }
         do {
             $sample = Read-Sample
             if (Test-InvalidBoardSample $sample) {

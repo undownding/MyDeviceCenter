@@ -1,149 +1,289 @@
 use super::*;
+use mdc_core::{
+    Gpu, Snapshot,
+    board::{Channel, Sensors},
+};
 
-pub struct Metric(&'static str, String, Option<f32>);
+pub struct Metric(String, String, Option<f32>);
 
 fn reading(n: Option<f32>, unit: &str) -> String {
-    n.filter(|n| n.is_finite()).map_or("—".into(), |v| {
-        let value = if unit == "V" {
-            format!("{v:.3}")
-        } else if v.fract() == 0. {
-            format!("{v:.0}")
-        } else {
-            format!("{v:.1}")
-        };
-        format!("{value} {unit}")
-    })
+    let Some(v) = n.filter(|n| n.is_finite()) else {
+        return "—".into();
+    };
+    let value = match unit {
+        "V" => format!("{v:.3}"),
+        "°C" => format!("{v:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned(),
+        "RPM" | "%" => format!("{:.0}", v.round()),
+        _ => format!("{v:.0}"),
+    };
+    format!("{value} {unit}")
 }
+
+fn plain(name: impl Into<String>, n: Option<f32>, unit: &str) -> Metric {
+    Metric(name.into(), reading(n, unit), None)
+}
+
+fn bar(name: &str, n: Option<f32>, unit: &str, max: f32) -> Metric {
+    let fraction = n.filter(|v| v.is_finite()).map(|v| (v / max).clamp(0., 1.));
+    Metric(name.into(), reading(n, unit), fraction)
+}
+
 fn percent(used: u64, total: u64) -> Option<f32> {
     (total > 0).then(|| 100. * used as f32 / total as f32)
 }
 
 impl Telemetry {
     pub fn metrics(&self) -> [Vec<Metric>; 5] {
-        let s = self.sample.as_ref();
-        let gpu = self.gpu();
-        let disk = s.and_then(|s| s.disks.as_ref().ok()).and_then(|v| {
-            v.iter()
-                .find(|d| d.mount.to_ascii_uppercase().starts_with("C:"))
-        });
-        let by_name = |name: &str, unit: &str| {
-            self.sensors()?
-                .channels
-                .iter()
-                .find(|c| c.name == name && c.unit == unit)
-                .map(|c| c.value)
-        };
-        let bar = |name, n: Option<f32>, unit, max| {
-            Metric(
-                name,
-                reading(n, unit),
-                Some((n.unwrap_or_default() / max as f32).clamp(0., 1.)),
-            )
-        };
-        let plain = |name, n, unit| Metric(name, reading(n, unit), None);
-        [
-            vec![
-                bar(
-                    "CPU",
-                    s.and_then(|s| s.cpu_max_reported_mhz).map(|v| v as f32),
-                    "MHz",
-                    6000,
-                ),
-                bar(
-                    "GPU",
-                    gpu.and_then(|g| g.graphics_clock_mhz).map(|v| v as f32),
-                    "MHz",
-                    3200,
-                ),
-                bar(
-                    "内存",
-                    self.system().and_then(|s| s.memory_mt_s).map(|v| v as f32),
-                    "MT/s",
-                    8000,
-                ),
-            ],
-            vec![
-                bar("CPU Core", by_name("CPU Core", "C"), "°C", 100),
-                bar(
-                    "CPU Package",
-                    self.sensors().and_then(|s| s.cpu_package_c),
-                    "°C",
-                    100,
-                ),
-                bar(
-                    "GPU",
-                    gpu.and_then(|g| g.temperature_c).map(|v| v as f32),
-                    "°C",
-                    100,
-                ),
-            ],
-            vec![
-                plain("CPU", s.map(|s| s.cpu_usage_percent), "%"),
-                plain(
-                    "GPU",
-                    gpu.and_then(|g| g.usage_percent).map(|v| v as f32),
-                    "%",
-                ),
-                plain(
-                    "内存",
-                    s.and_then(|s| percent(s.memory.used_bytes, s.memory.total_bytes)),
-                    "%",
-                ),
-                plain(
-                    "磁盘 (C:)",
-                    disk.and_then(|d| {
-                        percent(
-                            d.total_bytes.saturating_sub(d.available_bytes),
-                            d.total_bytes,
-                        )
-                    }),
-                    "%",
-                ),
-            ],
-            vec![
-                plain("Fan #1", self.rpm(0), "RPM"),
-                plain("Fan #2", self.rpm(1), "RPM"),
-                plain("Fan #3", self.rpm(2), "RPM"),
-                plain(
-                    "GPU Fan",
-                    gpu.and_then(|g| g.fan_0_rpm).map(|v| v as f32),
-                    "RPM",
-                ),
-            ],
-            ["Vcore", "AVCC", "+3.3V", "+3V Standby"]
-                .into_iter()
-                .map(|name| plain(name, by_name(name, "V"), "V"))
-                .collect(),
-        ]
+        metrics(self.sample.as_deref(), self.sensors(), self.system())
     }
 }
 
-fn group(name: &'static str, items: Vec<Metric>, compact: bool) -> Div {
-    let mut panel = col()
-        .flex_1()
-        .min_w_0()
-        .gap(px(if compact { 9. } else { 14. }))
-        .child(
-            row()
-                .justify_between()
-                .child(bold(name, if compact { 20. } else { 24. }))
-                .child(icon("stripes", 31., LINE)),
-        );
+// LHM identifiers end in /sensor-type/index. The device path distinguishes
+// identical adapters, and only NVIDIA device zero overlaps the NVML sample.
+fn gpu_path(c: &Channel) -> Option<&str> {
+    c.id.starts_with("/gpu-")
+        .then(|| c.id.rsplitn(3, '/').nth(2))
+        .flatten()
+}
+
+fn metrics(
+    sample: Option<&Snapshot>,
+    sensors: Option<&Sensors>,
+    system: Option<&mdc_core::probe::SystemInfo>,
+) -> [Vec<Metric>; 5] {
+    let channels = sensors.map_or(&[][..], |s| s.channels.as_slice());
+    let board = || channels.iter().filter(|c| gpu_path(c).is_none());
+    let bclk = |c: &Channel| {
+        matches!(
+            c.name.as_str(),
+            "Bus Speed" | "Bus Clock" | "CPU BCLK" | "BCLK"
+        )
+    };
+    let clocks = || board().filter(|c| c.unit == "MHz" && !bclk(c));
+    let core_clocks = clocks().filter(|c| {
+        ["P-Core #", "E-Core #", "CPU Core #"]
+            .iter()
+            .any(|prefix| c.name.starts_with(prefix))
+    });
+    let (sum, count) = core_clocks.fold((0., 0usize), |(sum, count), c| (sum + c.value, count + 1));
+    let cpu_mhz = if count > 0 {
+        Some(sum / count as f32)
+    } else {
+        sample
+            .and_then(|s| s.cpu_max_reported_mhz)
+            .map(|v| v as f32)
+    };
+    let core = board()
+        .find(|c| c.unit == "C" && c.name == "CPU Core")
+        .or_else(|| board().find(|c| c.unit == "C" && c.name == "Core Average"));
+    let mut freq = vec![
+        bar("CPU", cpu_mhz, "MHz", 6000.),
+        bar(
+            "CPU BCLK",
+            board()
+                .find(|c| c.unit == "MHz" && bclk(c))
+                .map(|c| c.value)
+                .or_else(|| system?.external_clock_mhz.map(|v| v as f32)),
+            "MHz",
+            100.,
+        ),
+    ];
+    let mut temp = vec![
+        bar("CPU", core.map(|c| c.value), "°C", 100.),
+        bar(
+            "CPU Package",
+            sensors.and_then(|s| s.cpu_package_c),
+            "°C",
+            100.,
+        ),
+    ];
+    let mut usage = vec![plain(
+        "CPU (平均)",
+        sample.map(|s| s.cpu_usage_percent),
+        "%",
+    )];
+    let mut fans: Vec<_> = board()
+        .filter(|c| c.unit == "RPM")
+        .map(|c| plain(&c.name, Some(c.value), "RPM"))
+        .collect();
+    let mut volts: Vec<_> = board()
+        .filter(|c| c.unit == "V")
+        .map(|c| plain(&c.name, Some(c.value), "V"))
+        .collect();
+    if fans.is_empty() {
+        fans.push(plain("主板风扇", None, "RPM"));
+    }
+    if volts.is_empty() {
+        volts.push(plain("主板电压", None, "V"));
+    }
+
+    let nvml = sample.and_then(|s| s.nvidia_gpu_0.as_ref().ok());
+    let mut adapters = Vec::new();
+    if nvml.is_some() {
+        adapters.push("/gpu-nvidia/0");
+    }
+    for path in channels.iter().filter_map(gpu_path) {
+        if !adapters.contains(&path) {
+            adapters.push(path);
+        }
+    }
+    if adapters.is_empty() {
+        adapters.push("/gpu-nvidia/0");
+    }
+    for (index, path) in adapters.into_iter().enumerate() {
+        let gpu = nvml.filter(|_| path == "/gpu-nvidia/0");
+        let fallback = |field: fn(&Gpu) -> Option<u32>| gpu.and_then(field).map(|v| v as f32);
+        let adapter = || channels.iter().filter(|c| gpu_path(c) == Some(path));
+        let value = |name: &str, unit: &str| {
+            adapter()
+                .find(|c| c.name == name && c.unit == unit)
+                .map(|c| c.value)
+        };
+        let label = if index == 0 {
+            "GPU".to_owned()
+        } else {
+            format!("GPU #{index}")
+        };
+        let memory = value("GPU Memory", "MHz").or_else(|| fallback(|g| g.memory_clock_mhz));
+        if index == 0 || memory.is_some() {
+            freq.push(plain(format!("{label} Memory Clock"), memory, "MHz"));
+        }
+        freq.push(plain(
+            format!("{label} Clock"),
+            value("GPU Core", "MHz").or_else(|| fallback(|g| g.graphics_clock_mhz)),
+            "MHz",
+        ));
+        temp.push(plain(
+            &label,
+            value("GPU Core", "C").or_else(|| fallback(|g| g.temperature_c)),
+            "°C",
+        ));
+        let load = value("GPU Core", "%").or_else(|| fallback(|g| g.usage_percent));
+        if load.is_none()
+            && let Some(d3d) = value("D3D 3D", "%")
+        {
+            usage.push(plain(format!("{label} (3D)"), Some(d3d), "%"));
+        } else {
+            usage.push(plain(&label, load, "%"));
+        }
+        let mut has_fan = false;
+        for c in adapter() {
+            let name = c.name.replacen("GPU", &label, 1);
+            match c.unit.as_str() {
+                "C" if c.name != "GPU Core" => temp.push(plain(name, Some(c.value), "°C")),
+                "MHz" if !matches!(c.name.as_str(), "GPU Core" | "GPU Memory") => {
+                    freq.push(plain(name, Some(c.value), "MHz"))
+                }
+                "RPM" => {
+                    fans.push(plain(name, Some(c.value), "RPM"));
+                    has_fan = true;
+                }
+                "V" => volts.push(plain(name, Some(c.value), "V")),
+                _ => {}
+            }
+        }
+        if !has_fan && index == 0 {
+            fans.push(plain("GPU Fan", fallback(|g| g.fan_0_rpm), "RPM"));
+        }
+    }
+    for prefix in ["P-Core", "E-Core"] {
+        if let Some(max) = clocks()
+            .filter(|c| c.name.starts_with(prefix))
+            .map(|c| c.value)
+            .reduce(f32::max)
+        {
+            freq.push(plain(format!("{prefix}s (Max)"), Some(max), "MHz"));
+        }
+    }
+    freq.push(plain(
+        "内存速率",
+        system.and_then(|s| s.memory_mt_s).map(|v| v as f32),
+        "MT/s",
+    ));
+    freq.extend(clocks().map(|c| plain(&c.name, Some(c.value), "MHz")));
+    temp.extend(
+        board()
+            .filter(|c| c.unit == "C" && !core.is_some_and(|cpu| cpu.id == c.id))
+            .map(|c| plain(&c.name, Some(c.value), "°C")),
+    );
+    // Present named readings before the board's unidentified auxiliary inputs.
+    temp.sort_by_key(|item| item.0.starts_with("Temperature #"));
+    volts.sort_by_key(|item| item.0.starts_with("Voltage #"));
+    usage.push(plain(
+        "内存",
+        sample.and_then(|s| percent(s.memory.used_bytes, s.memory.total_bytes)),
+        "%",
+    ));
+    if let Some(disks) = sample
+        .and_then(|s| s.disks.as_ref().ok())
+        .filter(|v| !v.is_empty())
+    {
+        for disk in disks {
+            let mount = disk.mount.trim_end_matches(['/', '\\']);
+            usage.push(plain(
+                format!("磁盘 ({mount})"),
+                percent(
+                    disk.total_bytes.saturating_sub(disk.available_bytes),
+                    disk.total_bytes,
+                ),
+                "%",
+            ));
+        }
+    } else {
+        usage.push(plain("磁盘", None, "%"));
+    }
+    [freq, temp, usage, fans, volts]
+}
+
+fn group(
+    name: &'static str,
+    items: Vec<Metric>,
+    compact: bool,
+    scroll: &gpui::ScrollHandle,
+) -> Div {
+    let gap = if compact { 6. } else { 9. };
+    let panel = col().flex_1().min_w_0().gap(px(gap)).child(
+        row()
+            .justify_between()
+            .child(bold(name, if compact { 20. } else { 24. }))
+            .child(icon("stripes", 31., LINE)),
+    );
+    let mut list = col()
+        .id(name)
+        .w_full()
+        .max_h(px(if compact { 183. } else { 226. }))
+        .gap(px(gap))
+        .overflow_y_scroll()
+        .track_scroll(scroll);
     for Metric(name, val, fraction) in items {
-        let mut item = col().gap(px(5.)).child(
+        let size = if compact { 12. } else { 14. };
+        let mut item = col().flex_none().gap(px(3.)).child(
             row()
                 .justify_between()
-                .child(label(name, if compact { 12. } else { 14. }, MUTED))
-                .child(label(val, if compact { 12. } else { 14. }, TEXT)),
+                .gap(px(6.))
+                .child(label(name, size, MUTED).flex_1().min_w_0().truncate())
+                .child(label(val, size, TEXT).flex_none()),
         );
         if let Some(f) = fraction {
             item = item.child(div().h(px(4.)).bg(rgb(LINE)).when(f > 0., |d| {
                 d.child(div().h_full().w(relative(f)).bg(gradient(0x554bff, RED)))
             }));
         }
-        panel = panel.child(item);
+        list = list.child(item);
     }
-    panel
+    let scroll = scroll.clone();
+    panel.child(
+        div()
+            .on_scroll_wheel(move |_, _, cx| {
+                if scroll.max_offset().height > px(0.) {
+                    cx.stop_propagation();
+                }
+            })
+            .child(list),
+    )
 }
 
 impl Desktop {
@@ -191,36 +331,49 @@ impl Desktop {
             .child(label(cpu.to_owned(), 14., MUTED))
             .child(label(format!("{memory}{bios}"), 13., MUTED));
         let [freq, temp, usage, fan, volts] = d.metrics();
+        let scroll = &self.monitor_scroll;
         let monitor = col()
             .flex_1()
             .min_w_0()
-            .gap(px(if compact { 19. } else { 29. }))
+            .gap(px(if compact { 15. } else { 21. }))
             .child(
                 row()
                     .justify_between()
+                    .gap(px(12.))
                     .child(heading("系统监控"))
-                    .child(label(
-                        d.gpu()
-                            .and_then(|g| g.name.clone())
-                            .unwrap_or("NVIDIA 数据不可用".into()),
-                        12.,
-                        DIM,
-                    )),
+                    .child(
+                        label(
+                            d.gpu()
+                                .and_then(|g| g.name.clone())
+                                .or_else(|| {
+                                    d.sensors()?
+                                        .channels
+                                        .iter()
+                                        .find(|c| gpu_path(c).is_some())
+                                        .map(|c| c.chip.clone())
+                                })
+                                .unwrap_or("GPU 数据不可用".into()),
+                            12.,
+                            DIM,
+                        )
+                        .min_w_0()
+                        .truncate(),
+                    ),
             )
             .child(
                 row()
                     .items_start()
                     .gap(px(gap))
-                    .child(group("频率", freq, compact))
-                    .child(group("温度", temp, compact)),
+                    .child(group("频率", freq, compact, &scroll[0]))
+                    .child(group("温度", temp, compact, &scroll[1])),
             )
             .child(
                 row()
                     .items_start()
                     .gap(px(gap))
-                    .child(group("使用率", usage, compact))
-                    .child(group("风扇", fan, compact))
-                    .child(group("电压", volts, compact)),
+                    .child(group("使用率", usage, compact, &scroll[2]))
+                    .child(group("风扇", fan, compact, &scroll[3]))
+                    .child(group("电压", volts, compact, &scroll[4])),
             );
         let external = col()
             .w(px(board_w))
@@ -304,6 +457,61 @@ mod tests {
     fn missing_is_not_zero() {
         assert_eq!(reading(None, "RPM"), "—");
         assert_eq!(reading(Some(0.), "RPM"), "0 RPM");
+        assert_eq!(reading(Some(752.6), "RPM"), "753 RPM");
+        assert_eq!(reading(Some(36.5), "%"), "37 %");
+        assert_eq!(reading(Some(39.54), "°C"), "39.54 °C");
         assert_eq!(percent(0, 0), None);
+    }
+
+    #[test]
+    fn monitor_groups_keep_extra_channels_and_limit_bars_to_cpu() {
+        let mut sensors: Sensors = serde_json::from_value(serde_json::json!({
+            "elevated": true, "motherboard": "ASUS", "cpu_package_c": 45, "channels": []
+        }))
+        .unwrap();
+        for (id, name, unit, value) in [
+            ("/intelcpu/0/clock/0", "Bus Speed", "MHz", 100.),
+            ("/intelcpu/0/clock/1", "P-Core #1", "MHz", 4900.),
+            ("/intelcpu/0/clock/2", "P-Core #2", "MHz", 5200.),
+            ("/gpu-nvidia/0/clock/4", "GPU Memory", "MHz", 810.),
+            ("/gpu-intel-integrated/0/clock/0", "GPU Core", "MHz", 550.),
+            ("/gpu-intel-integrated/0/load/8", "D3D 3D", "%", 3.8),
+            (
+                "/gpu-nvidia/0/temperature/3",
+                "GPU Memory Junction",
+                "C",
+                50.5,
+            ),
+            ("/lpc/chip/0/temperature/0", "CPU Core", "C", 34.),
+            ("/lpc/chip/0/fan/6", "Fan #7", "RPM", 752.6),
+            ("/gpu-nvidia/0/fan/1", "GPU Fan", "RPM", 0.),
+            ("/lpc/chip/0/voltage/12", "Voltage #13", "V", 1.024),
+        ] {
+            sensors.channels.push(Channel {
+                id: id.into(),
+                chip: String::new(),
+                name: name.into(),
+                unit: unit.into(),
+                value,
+            });
+        }
+        let [freq, temp, usage, fans, volts] = metrics(None, Some(&sensors), None);
+        for group in [&freq, &temp] {
+            assert!(group[..2].iter().all(|m| m.2.is_some()));
+            assert!(group[2..].iter().all(|m| m.2.is_none()));
+        }
+        assert!(
+            freq.iter()
+                .any(|m| m.0 == "P-Cores (Max)" && m.1 == "5200 MHz")
+        );
+        assert!(
+            freq.iter()
+                .any(|m| m.0 == "GPU #1 Clock" && m.1 == "550 MHz")
+        );
+        assert!(temp.iter().any(|m| m.1 == "50.5 °C"));
+        assert!(usage.iter().any(|m| m.1 == "4 %"));
+        assert_eq!(fans[0].1, "753 RPM");
+        assert_eq!(fans[1].1, "0 RPM");
+        assert_eq!(volts[0].1, "1.024 V");
     }
 }

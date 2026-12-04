@@ -51,6 +51,7 @@ pub struct Gpu {
     pub temperature_c: Option<u32>,
     pub power_w: Option<f64>,
     pub graphics_clock_mhz: Option<u32>,
+    pub memory_clock_mhz: Option<u32>,
     pub memory: Option<Capacity>,
     pub fan_0_percent: Option<u32>,
     pub fan_0_rpm: Option<u32>,
@@ -64,6 +65,7 @@ fn read_gpu(nvml: &Nvml) -> Result<Gpu, String> {
         temperature_c: gpu.temperature(TemperatureSensor::Gpu).ok(),
         power_w: gpu.power_usage().ok().map(|mw| f64::from(mw) / 1000.0),
         graphics_clock_mhz: gpu.clock_info(Clock::Graphics).ok(),
+        memory_clock_mhz: gpu.clock_info(Clock::Memory).ok(),
         memory: gpu.memory_info().ok().map(|m| Capacity {
             used_bytes: m.used,
             total_bytes: m.total,
