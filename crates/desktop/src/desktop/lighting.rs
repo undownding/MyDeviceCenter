@@ -1,4 +1,5 @@
 use super::*;
+use mdc_core::rgb::TKL_KEYS;
 use mdc_service::lighting::{CROSSFADE, Effect, GRADIENT, Targets, scale};
 fn preview(effect: Effect, pos: f32, time: f32) -> u32 {
     if effect.mode == 5 {
@@ -29,7 +30,7 @@ pub const SWATCH: [u32; 8] = [
 ];
 const DEVICES: [&str; 3] = ["主板 ARGB", "CHERRY 键盘", "内存 RGB"];
 
-type Paint = [Option<u32>; 87];
+type Paint = [Option<u32>; TKL_KEYS];
 pub struct Lights {
     pub sync: [bool; 3],
     pub leds: u8,
@@ -120,6 +121,11 @@ impl Lights {
         } else {
             preview(self.keyboard(), pos, t)
         }
+    }
+
+    fn key_colors(&self) -> [u32; TKL_KEYS] {
+        self.paint
+            .map(|color| scale(color.unwrap_or(0), self.local.brightness as f32 / 100.))
     }
 }
 
@@ -735,10 +741,50 @@ impl Desktop {
                 .top(px(pitch * 3.7 + 17.))
                 .child(bold("•  CHERRY", 12.)),
         );
-        let mut left = col().flex_1().gap(px(16.));
+        let running = self.data.lighting_running;
+        let mut actions = row().justify_between().child(heading(if l.per_key {
+            "逐键配色"
+        } else {
+            "基本灯效"
+        }));
+        if l.per_key || running || e.keyboard_mode().is_some() {
+            actions = actions.child(
+                btn(
+                    if !self.data.service_running() {
+                        "前往服务设置"
+                    } else if running {
+                        "停止发送"
+                    } else {
+                        "应用到键盘"
+                    },
+                    cx,
+                    move |s| {
+                        if !s.data.service_running() {
+                            s.page = Page::Settings;
+                        } else if !s.smoke {
+                            if s.lights.per_key {
+                                s.data.apply_keys(s.lights.key_colors());
+                            } else {
+                                s.data.apply_lighting(
+                                    Targets {
+                                        keyboard: true,
+                                        memory: false,
+                                        strips: false,
+                                        header: 0,
+                                        leds: 0,
+                                    },
+                                    e,
+                                );
+                            }
+                        }
+                    },
+                )
+                .border_color(rgb(RED)),
+            );
+        }
+        let mut left = col().flex_1().gap(px(16.)).child(actions);
         if l.per_key {
             left = left
-                .child(heading("逐键配色"))
                 .child(label(
                     format!(
                         "已上色 {} / 87 键 · 选择颜色后点击键帽",
@@ -766,41 +812,22 @@ impl Desktop {
                             }
                         }))
                         .child(btn("清空", cx, |s| s.lights.paint(&[]))),
-                );
-        } else {
-            let running = self.data.lighting_running;
-            let mut actions = row().justify_between().child(heading("基本灯效"));
-            if running || e.keyboard_mode().is_some() {
-                actions = actions.child(
-                    btn(
-                        if !self.data.service_running() {
-                            "前往服务设置"
-                        } else if running {
-                            "停止发送"
-                        } else {
-                            "应用到键盘"
-                        },
-                        cx,
-                        move |s| {
-                            if !s.data.service_running() {
-                                s.page = Page::Settings;
-                            } else if !s.smoke {
-                                s.data.apply_lighting(
-                                    Targets {
-                                        keyboard: true,
-                                        memory: false,
-                                        strips: false,
-                                        header: 0,
-                                        leds: 0,
-                                    },
-                                    e,
-                                );
-                            }
-                        },
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(0xffc48a))
+                        .child("应用会覆盖键盘的自定义配色，未上色的按键将熄灭。"),
+                )
+                .when(!self.data.lighting_note.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(MUTED))
+                            .child(self.data.lighting_note.clone()),
                     )
-                    .border_color(rgb(RED)),
-                );
-            }
+                });
+        } else {
             let hint = if !running && e.keyboard_mode().is_none() {
                 "键盘不支持当前同步灯效。选择渐变可使用整盘往返变色。"
             } else if !self.data.lighting_note.is_empty() {
@@ -810,7 +837,7 @@ impl Desktop {
             } else {
                 "独立配色。应用后键盘可能保留当前灯效。"
             };
-            left = left.child(actions).child(self.modes(e, cx)).child(
+            left = left.child(self.modes(e, cx)).child(
                 div()
                     .text_size(px(13.))
                     .text_color(rgb(MUTED))
@@ -860,7 +887,7 @@ impl Desktop {
                     }))
                     .child(div().flex_1())
                     .child(label(
-                        format!("{} · 整盘 HID 直连，逐键仅预览", self.data.hid("046A:01BC")),
+                        format!("{} · HID 直连 · 87 键", self.data.hid("046A:01BC")),
                         13.,
                         DIM,
                     )),
@@ -918,6 +945,25 @@ mod tests {
         assert_eq!(lights.paint[0], Some(0xffffff));
         assert_eq!(lights.keyboard().color_b(), 0x445566);
     }
+    #[test]
+    fn per_key_canvas_scales_painted_keys_and_turns_the_rest_off() {
+        let mut lights = Lights::default();
+        lights.detach();
+        lights.per_key = true;
+        lights.local.brightness = 50;
+        lights.local.color = 0x804020;
+        let wasd = group_keys(&["W", "A", "S", "D"]);
+        assert_eq!(wasd, [35, 51, 52, 53]);
+        assert_eq!(group_keys(&["↑", "←", "↓", "→"]), [75, 84, 85, 86]);
+        lights.paint(&wasd);
+        let colors = lights.key_colors();
+        for (i, color) in colors.into_iter().enumerate() {
+            assert_eq!(color, if wasd.contains(&i) { 0x402010 } else { 0 });
+        }
+        lights.paint(&[]);
+        assert_eq!(lights.key_colors(), [0; TKL_KEYS]);
+    }
+
     #[test]
     fn tkl_is_complete() {
         let keys = layout();

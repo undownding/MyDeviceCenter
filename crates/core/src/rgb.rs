@@ -1,6 +1,8 @@
 //! Native, model-specific RGB output. Never open a keyboard input collection.
 //! Protocol references and tested devices are documented in docs/hardware-controls.md.
 use hidapi::{HidApi, HidDevice};
+mod cherry;
+pub use cherry::TKL_KEYS;
 use std::{io, ptr::null};
 use windows_sys::Win32::{
     Foundation::{
@@ -188,18 +190,31 @@ fn exchange<const N: usize>(dev: &HidDevice, request: [u8; N]) -> io::Result<[u8
 pub enum KeyboardMode {
     Static,
     Breathing,
+    Custom,
     Spectrum,
     Wave,
     Off,
 }
 
+fn checked_cherry_report(mut p: [u8; 64]) -> [u8; 64] {
+    let sum: u16 = p[3..].iter().map(|&v| v as u16).sum();
+    p[1..3].copy_from_slice(&sum.to_le_bytes());
+    p
+}
+
+fn cherry_read(offset: u8, len: u8) -> [u8; 64] {
+    let mut p = [0; 64];
+    p[..6].copy_from_slice(&[4, 0, 0, 5, len, offset]);
+    checked_cherry_report(p)
+}
+
 fn cherry_packet(mode: KeyboardMode, rgb: u32, brightness: u8, speed: u8) -> [u8; 64] {
-    let mut p = [0u8; 64];
     let level = ((brightness.min(100) as u16 * 4).div_ceil(100)) as u8;
     let rate = 4 - (speed.min(100) as u16 * 4 / 100) as u8;
     let pattern = match mode {
         KeyboardMode::Static | KeyboardMode::Off => 3,
         KeyboardMode::Breathing => 2,
+        KeyboardMode::Custom => 8,
         KeyboardMode::Spectrum => 1,
         KeyboardMode::Wave => 0,
     };
@@ -209,11 +224,42 @@ fn cherry_packet(mode: KeyboardMode, rgb: u32, brightness: u8, speed: u8) -> [u8
         level
     };
     let [_, r, g, b] = rgb.to_be_bytes();
+    let mut p = [0; 64];
     p[0] = 4;
     p[3..17].copy_from_slice(&[6, 9, 0, 0, 0x55, 0, pattern, level, rate, 0, 0, r, g, b]);
-    let sum: u16 = p[3..].iter().map(|&v| v as u16).sum();
-    p[1..3].copy_from_slice(&sum.to_le_bytes());
-    p
+    checked_cherry_report(p)
+}
+
+/// Stored CHERRY configuration. Neither level nor delay measures the current animation frame.
+#[derive(Debug, PartialEq, Eq)]
+pub struct KeyboardSettings {
+    pub effect_id: u8,
+    pub brightness_level: u8,
+    pub delay_level: u8,
+    pub rgb: u32,
+    pub lights_off: bool,
+}
+
+impl KeyboardSettings {
+    fn decode(config: [u8; 64], off: [u8; 64]) -> io::Result<Self> {
+        // On 01BC/0102 the reply echoes the request checksum, not a sum over the returned data.
+        if config[..8] != cherry_read(0, 9)[..8]
+            || off[..8] != cherry_read(0x15, 1)[..8]
+            || config[8] != 0
+            || config[10] > 4
+            || config[11] > 4
+            || off[8] > 1
+        {
+            return Err(io::Error::other("CHERRY 灯效配置回复不匹配"));
+        }
+        Ok(Self {
+            effect_id: config[9],
+            brightness_level: config[10],
+            delay_level: config[11],
+            rgb: u32::from_be_bytes([0, config[14], config[15], config[16]]),
+            lights_off: off[8] != 0,
+        })
+    }
 }
 
 pub struct Keyboard {
@@ -228,6 +274,13 @@ impl Keyboard {
             dev: Device::Cherry.open()?,
             _lease: lease,
         })
+    }
+
+    /// Read only the lighting header and off flag. No mode change or write session.
+    pub fn settings(&self) -> io::Result<KeyboardSettings> {
+        let config = exchange(&self.dev, cherry_read(0, 9))?;
+        let off = exchange(&self.dev, cherry_read(0x15, 1))?;
+        KeyboardSettings::decode(config, off)
     }
 
     fn set(&self, mode: KeyboardMode, rgb: u32, brightness: u8, speed: u8) -> io::Result<()> {
@@ -408,6 +461,31 @@ mod tests {
         assert!(!Device::Cherry.matches_report(&desc(4, 63)[..11]));
         assert!(Device::Board.matches_report(&desc(0xec, 64)));
         assert!(!Device::Board.matches_report(&desc(4, 63)));
+    }
+    #[test]
+    fn native_breathing_reports_configured_levels() {
+        let mut config = cherry_read(0, 9);
+        let off = cherry_read(0x15, 1);
+        assert_eq!(&config[..8], &[4, 14, 0, 5, 9, 0, 0, 0]);
+        assert_eq!(&off[..8], &[4, 27, 0, 5, 1, 0x15, 0, 0]);
+        assert!(config[8..].iter().chain(&off[8..]).all(|&b| b == 0));
+        config[8..17].copy_from_slice(&[0, 2, 4, 2, 0, 0, 0xff, 0x44, 0]);
+        assert_eq!(
+            KeyboardSettings::decode(config, off).unwrap(),
+            KeyboardSettings {
+                effect_id: 2,
+                brightness_level: 4,
+                delay_level: 2,
+                rgb: 0xff4400,
+                lights_off: false,
+            }
+        );
+        for (i, value) in [(3, 6), (4, 8), (5, 1), (7, 0xff), (8, 1), (10, 5), (11, 5)] {
+            let mut invalid = config;
+            invalid[i] = value;
+            assert!(KeyboardSettings::decode(invalid, off).is_err());
+        }
+        assert!(KeyboardSettings::decode(config, config).is_err());
     }
     #[test]
     fn static_cyan_has_one_valid_parameter_packet() {

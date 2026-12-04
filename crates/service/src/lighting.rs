@@ -149,10 +149,12 @@ pub fn hsv(h: f32, s: f32, v: f32) -> u32 {
     let channel = |a: f32| ((a + v - c) * 255.).round().clamp(0., 255.) as u32;
     channel(r) << 16 | channel(g) << 8 | channel(b)
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Command {
     Status,
     Apply(Targets, Effect),
+    /// One complete ANSI TKL canvas in desktop order. No device offsets on the wire.
+    PerKey(Vec<u32>),
     Stop,
 }
 

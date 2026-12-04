@@ -219,21 +219,26 @@ impl Player {
             }
             Command::Apply(targets, effect) => {
                 validate(targets, effect)?;
-                if self.job.is_some() {
-                    return Ok(Status {
-                        running: true,
-                        note: "灯效正在运行，请先停止发送".into(),
-                    });
+                return Ok(self.start(move |active, note| {
+                    run(targets, effect, active, |live| *note.lock().unwrap() = live)
+                }));
+            }
+            Command::PerKey(colors) => {
+                let colors: [u32; rgb::TKL_KEYS] =
+                    colors.try_into().map_err(|_| io::ErrorKind::InvalidData)?;
+                if colors.iter().any(|&c| c > 0xffffff) {
+                    return Err(io::ErrorKind::InvalidData.into());
                 }
-                let active = self.active.clone();
-                let note = self.note.clone();
-                active.store(true, Ordering::Release);
-                *note.lock().unwrap() = "正在应用灯效".into();
-                self.job = Some(thread::spawn(move || {
-                    let result = run(targets, effect, &active, |live| {
-                        *note.lock().unwrap() = live
-                    });
-                    *note.lock().unwrap() = result;
+                return Ok(self.start(move |active, _| {
+                    match Keyboard::open().and_then(|keyboard| {
+                        if !active.load(Ordering::Acquire) {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        keyboard.show_keys(&colors)
+                    }) {
+                        Ok(()) => "已发送 87 键配色，CHERRY 已确认逐键模式".into(),
+                        Err(e) => format!("逐键配色未完成。{e}"),
+                    }
                 }));
             }
         }
@@ -241,6 +246,30 @@ impl Player {
             running: self.job.is_some(),
             note: self.note.lock().unwrap().clone(),
         })
+    }
+
+    fn start(
+        &mut self,
+        work: impl FnOnce(&AtomicBool, &Mutex<String>) -> String + Send + 'static,
+    ) -> Status {
+        if self.job.is_some() {
+            return Status {
+                running: true,
+                note: "灯效正在运行，请先停止发送".into(),
+            };
+        }
+        let active = self.active.clone();
+        let note = self.note.clone();
+        active.store(true, Ordering::Release);
+        *note.lock().unwrap() = "正在应用灯效".into();
+        self.job = Some(thread::spawn(move || {
+            let result = work(&active, &note);
+            *note.lock().unwrap() = result;
+        }));
+        Status {
+            running: true,
+            note: self.note.lock().unwrap().clone(),
+        }
     }
 }
 
@@ -478,6 +507,15 @@ mod tests {
                 Effect { mode, ..effect }.supports_memory(),
                 matches!(mode, 0 | 1 | 5)
             );
+        }
+    }
+
+    #[test]
+    fn invalid_per_key_requests_never_start_a_job() {
+        let mut player = Player::default();
+        for colors in [vec![], vec![0; 86], vec![0; 88], vec![0x1000000; 87]] {
+            assert!(player.command(Command::PerKey(colors)).is_err());
+            assert!(!player.command(Command::Status).unwrap().running);
         }
     }
 

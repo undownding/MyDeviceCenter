@@ -341,19 +341,30 @@ impl Telemetry {
     }
 
     pub fn apply_lighting(&mut self, targets: Targets, effect: Effect) {
+        if !self.lighting_running && !(targets.memory || targets.strips || targets.keyboard) {
+            self.lighting_note = "请先选择同步设备".into();
+            return;
+        }
+        self.send_lighting(effect.apply(targets));
+    }
+
+    pub fn apply_keys(&mut self, colors: [u32; mdc_core::rgb::TKL_KEYS]) {
+        self.send_lighting(Command::PerKey(colors.into()));
+    }
+
+    fn send_lighting(&mut self, command: Command) {
         if self.setup_pending.is_some() {
             return;
         }
         let command = if self.lighting_running {
             Command::Stop
-        } else if targets.memory || targets.strips || targets.keyboard {
-            effect.apply(targets)
         } else {
-            self.lighting_note = "请先选择同步设备".into();
-            return;
+            command
         };
         if self.actions.try_send(Action::Lights(command)).is_ok() {
             self.lighting_note = "正在等待服务确认".into();
+        } else {
+            self.lighting_note = "灯光服务忙，请稍后重试".into();
         }
     }
 

@@ -4,6 +4,18 @@ use mdc_core::rgb::{self, KeyboardMode};
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some("--probe-keyboard") if args.next().is_none() => {
+            let s = rgb::Keyboard::open()?.settings()?;
+            println!(
+                "CHERRY 配置：模式 0x{:02X}，亮度档 {}，延时档 {}，颜色 #{:06X}，关闭标志 {}",
+                s.effect_id,
+                s.brightness_level,
+                s.delay_level,
+                s.rgb,
+                u8::from(s.lights_off)
+            );
+            println!("亮度档和延时档只反映设置，无法据此读取瞬时亮度或呼吸周期。");
+        }
         Some("--probe-memory") if args.next().is_none() => {
             mdc_core::dram::probe(
                 std::path::Path::new("target/SmbusI801.bin"),

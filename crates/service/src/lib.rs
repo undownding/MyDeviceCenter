@@ -112,7 +112,8 @@ pub fn serve_lights(
     running: &AtomicBool,
     handle: impl FnOnce(Command) -> io::Result<Status>,
 ) -> io::Result<()> {
-    let command = peer.receive(512, Duration::from_secs(2), running)?;
+    // A full 87-key canvas uses up to 87 eight-digit RGB values plus JSON framing.
+    let command = peer.receive(1024, Duration::from_secs(2), running)?;
     peer.send(&handle(command)?)?;
     // Wait until the client has read the response before resetting the pipe.
     peer.receive::<()>(4, Duration::from_secs(2), running)
@@ -236,6 +237,10 @@ mod tests {
                                 assert_eq!(e.mode, 4);
                                 playing = true;
                             }
+                            Command::PerKey(colors) => {
+                                assert_eq!(colors, vec![0xffffff; mdc_core::rgb::TKL_KEYS]);
+                                playing = true;
+                            }
                             Command::Status => assert!(playing),
                             Command::Stop => {
                                 playing = false;
@@ -272,6 +277,7 @@ mod tests {
             .running
         );
         assert!(request(Command::Status).running);
+        assert!(request(Command::PerKey(vec![0xffffff; mdc_core::rgb::TKL_KEYS])).running);
         assert!(!request(Command::Stop).running);
         handle.join().unwrap();
     }
