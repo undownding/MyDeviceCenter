@@ -6,7 +6,6 @@ Push-Location (Join-Path $PSScriptRoot '..')
 try {
     & (Join-Path $PSScriptRoot 'prepare-smbus.ps1')
     $files = [ordered]@{
-        'mdc-service.exe' = 'target/release/mdc-service.exe'
         'mdc-desktop.exe' = 'target/release/mdc-desktop.exe'
         'target/LibreHardwareMonitor-0.9.6.zip' = 'target/LibreHardwareMonitor-0.9.6.zip'
         'target/SmbusI801.bin' = 'target/SmbusI801.bin'

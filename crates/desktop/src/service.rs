@@ -55,12 +55,7 @@ pub fn setup(action: Setup) -> io::Result<()> {
             SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
         },
     };
-    let exe = std::env::current_exe()?.with_file_name("mdc-service.exe");
-    if !exe.is_file() {
-        return Err(io::Error::other(
-            "缺少 mdc-service.exe，请完整解压安装包或运行 scripts/build-desktop.ps1",
-        ));
-    }
+    let exe = std::env::current_exe()?;
     let path: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,

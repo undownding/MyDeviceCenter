@@ -311,6 +311,9 @@ pub fn run(smoke: bool) -> std::io::Result<()> {
             })
             .detach();
             cx.open_window(options, |window, cx| {
+                if !smoke {
+                    crate::instance::register(window, cx).expect("Failed to mark desktop window");
+                }
                 cx.new(|cx| Desktop::new(window, cx, smoke))
             })
             .expect("Failed to create desktop window");

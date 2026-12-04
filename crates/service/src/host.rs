@@ -1,5 +1,5 @@
+use crate::{BOARD, LIGHTS, NAME, pipe::Pipe};
 use mdc_core::board;
-use mdc_service::{BOARD, LIGHTS, NAME, pipe::Pipe};
 use std::{
     ffi::OsString,
     io,
@@ -72,7 +72,7 @@ fn serve(ready: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         // The lighting job belongs to the service, independent of either pipe connection.
         let mut output = crate::output::Player::default();
         let result = lights.listen(&RUNNING, |peer| {
-            mdc_service::serve_lights(peer, &RUNNING, |command| output.command(command))
+            crate::serve_lights(peer, &RUNNING, |command| output.command(command))
         });
         RUNNING.store(false, Ordering::Release);
         monitor
@@ -83,7 +83,7 @@ fn serve(ready: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
 }
 
 fn monitor_session(peer: &mut Pipe) -> io::Result<()> {
-    mdc_service::serve_monitor(peer, &RUNNING, |publish| {
+    crate::serve_monitor(peer, &RUNNING, |publish| {
         board::watch(
             &crate::component("LibreHardwareMonitor-0.9.6.zip")?,
             publish,

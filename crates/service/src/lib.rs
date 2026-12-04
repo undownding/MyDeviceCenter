@@ -1,8 +1,14 @@
-//! Local IPC for MyDeviceCenter. Hardware writes live in the service binary.
+//! Hardware service and local IPC for MyDeviceCenter.
 #![cfg(windows)]
 
+mod host;
+mod install;
 pub mod lighting;
+mod output;
 pub mod pipe;
+
+pub use host::dispatch;
+pub use install::{install, start, uninstall};
 
 use lighting::{Command, Status};
 use mdc_core::board::{FanCommand, Report};
@@ -18,8 +24,19 @@ use windows_service::{
 use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
 
 pub const NAME: &str = "MyDeviceCenter";
+pub const SERVICE_ARG: &str = "--service";
 pub const BOARD: &str = r"\\.\pipe\MyDeviceCenter.Board.v1";
 pub const LIGHTS: &str = r"\\.\pipe\MyDeviceCenter.Lights.v1";
+
+fn component(name: &str) -> io::Result<std::path::PathBuf> {
+    let path = std::env::current_exe()?.with_file_name(name);
+    if !path.is_file() {
+        return Err(io::Error::other(format!(
+            "服务缺少 {name}，请准备组件后重新安装服务"
+        )));
+    }
+    Ok(path)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {

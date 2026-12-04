@@ -1,10 +1,10 @@
 //! Only explicit setup commands modify the SCM. Never register a portable, user-writable path.
-use mdc_service::NAME;
+use crate::{NAME, SERVICE_ARG};
 use std::{
     ffi::OsString,
     fs, io,
     os::windows::ffi::OsStringExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::null_mut,
     thread,
     time::{Duration, Instant},
@@ -19,7 +19,8 @@ use windows_service::{
 use windows_sys::Win32::UI::Shell::{CSIDL_PROGRAM_FILES, SHGetFolderPathW};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const EXE: &str = "mdc-service.exe";
+const EXE: &str = "mdc-desktop.exe";
+const LEGACY_EXE: &str = "mdc-service.exe";
 const COMPONENTS: [&str; 2] = ["LibreHardwareMonitor-0.9.6.zip", "SmbusI801.bin"];
 
 fn directory() -> io::Result<PathBuf> {
@@ -39,6 +40,21 @@ fn directory() -> io::Result<PathBuf> {
     }
     let end = path.iter().position(|&c| c == 0).unwrap();
     Ok(PathBuf::from(OsString::from_wide(&path[..end])).join("MyDeviceCenter Service"))
+}
+
+fn service_info(dir: &Path) -> ServiceInfo {
+    ServiceInfo {
+        name: NAME.into(),
+        display_name: "MyDeviceCenter Hardware Service".into(),
+        service_type: ServiceType::OWN_PROCESS,
+        start_type: ServiceStartType::AutoStart,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: dir.join(EXE),
+        launch_arguments: vec![SERVICE_ARG.into()],
+        dependencies: vec![],
+        account_name: None,
+        account_password: None,
+    }
 }
 
 pub fn install() -> Result<()> {
@@ -65,18 +81,7 @@ pub fn install() -> Result<()> {
             }
         }
         Ok(manager.create_service(
-            &ServiceInfo {
-                name: NAME.into(),
-                display_name: "MyDeviceCenter Hardware Service".into(),
-                service_type: ServiceType::OWN_PROCESS,
-                start_type: ServiceStartType::AutoStart,
-                error_control: ServiceErrorControl::Normal,
-                executable_path: dir.join(EXE),
-                launch_arguments: vec![],
-                dependencies: vec![],
-                account_name: None,
-                account_password: None,
-            },
+            &service_info(&dir),
             ServiceAccess::START | ServiceAccess::QUERY_STATUS,
         )?)
     };
@@ -124,7 +129,7 @@ fn remove_files() -> Result<()> {
     let dir = directory()?;
     // SCM can report Stopped shortly before Windows releases the executable.
     let start = Instant::now();
-    for name in [EXE].into_iter().chain(COMPONENTS) {
+    for name in [EXE, LEGACY_EXE].into_iter().chain(COMPONENTS) {
         loop {
             match fs::remove_file(dir.join(name)) {
                 Err(e)
@@ -140,4 +145,19 @@ fn remove_files() -> Result<()> {
     }
     fs::remove_dir(dir)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scm_launches_the_installed_copy_in_service_mode() {
+        let dir = Path::new(r"C:\Program Files\MyDeviceCenter Service");
+        let info = service_info(dir);
+        assert_eq!(info.executable_path, dir.join("mdc-desktop.exe"));
+        assert_eq!(info.launch_arguments, ["--service"]);
+        assert_eq!(info.service_type, ServiceType::OWN_PROCESS);
+        assert_eq!(info.start_type, ServiceStartType::AutoStart);
+    }
 }

@@ -1,6 +1,6 @@
 //! Apply the keyboard's built-in effect once. Only animated ARGB needs a frame loop.
+use crate::lighting::{Command, Effect, Status, Targets};
 use mdc_core::rgb::{self, Board, Zone};
-use mdc_service::lighting::{Command, Effect, Status, Targets};
 use std::{
     io,
     sync::{

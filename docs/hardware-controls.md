@@ -2,17 +2,19 @@
 
 ## 安装服务与连接主板
 
-桌面端始终以普通用户身份启动。完整解压便携包，或从源码运行 `.\scripts\fetch-lhm.ps1` 和 `.\scripts\build-desktop.ps1 -Release`。在 **监控与服务** 点击 **安装服务** 并确认管理员提示。安装程序将服务和已有的硬件组件复制到 `%ProgramFiles%\MyDeviceCenter Service`，将 `MyDeviceCenter` 注册为随系统自动启动的 LocalSystem 服务。取消安装仍可查看基础读数。已安装但停止时，可点击 **启动服务**。
+完整解压便携包，或从源码运行 `.\scripts\fetch-lhm.ps1` 和 `.\scripts\build-desktop.ps1 -Release`。正常打开桌面，在 **监控与服务** 点击 **安装服务** 并确认管理员提示。安装程序将 `mdc-desktop.exe` 和已有的硬件组件复制到 `%ProgramFiles%\MyDeviceCenter Service`，将 `MyDeviceCenter` 注册为随系统自动启动的 LocalSystem 服务。Windows 服务控制管理器以 `--service` 参数启动该副本。服务进程不创建窗口。取消安装仍可查看基础读数。已安装但停止时，可点击 **启动服务**。
 
 桌面启动时自动连接已运行的服务。安装或启动服务后也会自动连接。同一时间只接受一个主板监控会话，其他窗口会等待通道释放并自动重试。点击 **停止监控** 或 **取消等待** 后，本次桌面会话暂停自动连接，可点击 **启用主板监控** 恢复。退出桌面会结束本次采集，灯光可继续独立运行。
 
 服务运行或已停止时，均可在 **监控与服务** 点击 **移除服务**。确认移除并批准管理员提示后，服务会停止采集和灯效发送，交还风扇控制并移除服务文件。桌面程序和自定义色板会保留。
 
-升级服务或补装组件时，也可以关闭桌面，在管理员 PowerShell 中从新版便携包目录运行以下命令。
+从旧版双 EXE 升级或补装组件时，可在新版桌面中先移除服务，再安装服务。也可以关闭桌面，在管理员 PowerShell 中从新版便携包目录运行以下命令。等待移除完成后再安装，以免两个进程同时操作服务目录。
 
 ```powershell
-.\mdc-service.exe --uninstall
-.\mdc-service.exe --install
+foreach ($action in '--uninstall', '--install') {
+    $p = Start-Process -FilePath .\mdc-desktop.exe -ArgumentList $action -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "$action 失败，退出码为 $($p.ExitCode)" }
+}
 ```
 
 - 解压便携包时保留 EXE 旁的 `target/LibreHardwareMonitor-0.9.6.zip`。源码构建可用 `.\scripts\fetch-lhm.ps1` 准备此文件。缺少文件时主板监控不可用，HID 灯光仍可独立使用。采集端会在加载前校验 SHA-256。

@@ -2676,6 +2676,7 @@ dependencies = [
  "image",
  "mdc-core",
  "mdc-service",
+ "raw-window-handle",
  "serde_json",
  "windows-sys 0.61.2",
 ]
