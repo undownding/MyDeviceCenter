@@ -216,18 +216,39 @@ fn cherry_packet(mode: KeyboardMode, rgb: u32, brightness: u8, speed: u8) -> [u8
     p
 }
 
-/// One native effect request per explicit apply. Never stream or write key mappings.
-pub fn set_keyboard(mode: KeyboardMode, rgb: u32, brightness: u8, speed: u8) -> io::Result<()> {
-    let _lease = Lease::take(windows_sys::w!("Local\\MyDeviceCenter-Cherry-01BC"))?;
-    let dev = Device::Cherry.open()?;
-    let reply = exchange(&dev, cherry_packet(mode, rgb, brightness, speed))?;
-    if reply[3] != 6 {
-        return Err(io::Error::other(format!(
-            "CHERRY 回复与灯效命令不匹配 ({:02X?})",
-            &reply[..9]
-        )));
+pub struct Keyboard {
+    dev: HidDevice,
+    _lease: Lease,
+}
+
+impl Keyboard {
+    pub fn open() -> io::Result<Self> {
+        let lease = Lease::take(windows_sys::w!("Local\\MyDeviceCenter-Cherry-01BC"))?;
+        Ok(Self {
+            dev: Device::Cherry.open()?,
+            _lease: lease,
+        })
     }
-    Ok(())
+
+    fn set(&self, mode: KeyboardMode, rgb: u32, brightness: u8, speed: u8) -> io::Result<()> {
+        let reply = exchange(&self.dev, cherry_packet(mode, rgb, brightness, speed))?;
+        if reply[3] != 6 {
+            return Err(io::Error::other(format!(
+                "CHERRY 回复与灯效命令不匹配 ({:02X?})",
+                &reply[..9]
+            )));
+        }
+        Ok(())
+    }
+
+    /// The frame already includes brightness. Keep the four-step hardware level fixed.
+    pub fn show(&self, rgb: u32) -> io::Result<()> {
+        self.set(KeyboardMode::Static, rgb, 100, 50)
+    }
+}
+
+pub fn set_keyboard(mode: KeyboardMode, rgb: u32, brightness: u8, speed: u8) -> io::Result<()> {
+    Keyboard::open()?.set(mode, rgb, brightness, speed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

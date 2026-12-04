@@ -1,6 +1,9 @@
-//! Apply the keyboard's built-in effect once. Only animated ARGB needs a frame loop.
-use crate::lighting::{Command, Effect, Status, Targets};
-use mdc_core::rgb::{self, Board, Zone};
+//! The playback thread owns the device handles and one monotonic frame clock.
+use crate::lighting::{CROSSFADE, Command, Effect, GRADIENT, Status, Targets};
+use mdc_core::{
+    dram,
+    rgb::{self, Board, Keyboard, Zone},
+};
 use std::{
     io,
     sync::{
@@ -11,91 +14,188 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn show(board: &mut Board, targets: Targets, effect: Effect, t: f32) -> io::Result<()> {
-    let pixels: Vec<_> = (0..targets.leds)
-        .map(|i| effect.hardware_color(i as f32 / targets.leds as f32, t))
-        .collect();
+fn show(board: &mut Board, targets: Targets, pixels: &[u32]) -> io::Result<()> {
     let n = board.layout().strips;
     if n == 0 || targets.header > n {
         return Err(io::Error::other("固件未报告所选 ARGB 接针"));
     }
     for index in 0..n {
         if targets.header == 0 || targets.header == index + 1 {
-            board.show(Zone::Strip(index), &pixels)?;
+            board.show(Zone::Strip(index), pixels)?;
         }
     }
     Ok(())
 }
 
-fn run(targets: Targets, effect: Effect, active: &AtomicBool, live: impl FnOnce(String)) -> String {
-    let mut notes = Vec::new();
-    if targets.keyboard && active.load(Ordering::Acquire) {
-        notes.push(match effect.keyboard_mode() {
-            None => "CHERRY 不支持闪烁，已跳过".to_owned(),
-            Some(mode) => {
-                match rgb::set_keyboard(mode, effect.color, effect.brightness, effect.speed) {
-                    Ok(()) => "CHERRY 已响应".to_owned(),
-                    Err(e) => format!("CHERRY 未确认。{e}"),
-                }
-            }
-        });
-    }
-    if targets.memory && active.load(Ordering::Acquire) {
-        notes.push(if effect.animated() {
-            "内存仅支持恒亮和关闭，本次已跳过".into()
-        } else {
-            let [_, r, g, b] = effect.hardware_color(0., 0.).to_be_bytes();
-            match crate::component("SmbusI801.bin")
-                .and_then(|path| mdc_core::dram::apply(&path, mdc_core::dram::Color([r, g, b])))
-            {
-                Ok(()) => "两条内存颜色回读一致".into(),
-                Err(e) => format!("内存未确认。{e}"),
-            }
-        });
-    }
-    if targets.strips && active.load(Ordering::Acquire) {
-        let mut board = match Board::open().and_then(|mut b| {
-            show(&mut b, targets, effect, 0.)?;
-            Ok(b)
-        }) {
-            Ok(b) => b,
-            Err(e) => {
-                notes.push(format!("ARGB 未完成。{e}"));
-                return notes.join(" · ");
-            }
-        };
-        let desc = if targets.header == 0 {
-            format!("{} 路 ARGB", board.layout().strips)
-        } else {
-            format!("ARGB {}", targets.header)
-        };
-        if effect.animated() {
-            let start = Instant::now();
-            live(format!(
-                "{}{}正在播放",
-                if notes.is_empty() {
-                    String::new()
-                } else {
-                    format!("{} · ", notes.join(" · "))
-                },
-                desc
-            ));
-            while active.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(80));
-                if !active.load(Ordering::Acquire) {
-                    break;
-                }
-                if let Err(e) = show(&mut board, targets, effect, start.elapsed().as_secs_f32()) {
-                    notes.push(format!("{desc} 已中断。{e}"));
-                    return notes.join(" · ");
-                }
-            }
-            notes.push("已停止发送 ARGB 动画，灯光可能保留最后一帧".into());
-        } else {
-            notes.push(format!("{desc} 已发送"))
+type SendFrame = Box<dyn FnMut(&[u32]) -> io::Result<()>>;
+struct Output {
+    name: String,
+    send: SendFrame,
+}
+
+// Sample both ends of the fade even at maximum speed. Derive deadlines from
+// elapsed time so a slow device can skip frames without shifting the cycle.
+fn tick(effect: Effect, elapsed_ms: u64) -> (f32, Duration) {
+    let period = effect.period_ms();
+    let frames = 2 * period.div_ceil(2 * 80);
+    let index = elapsed_ms * frames / period;
+    let phase = (index % frames) as f32 / frames as f32;
+    let next = ((index + 1) * period).div_ceil(frames);
+    (phase, Duration::from_millis(next))
+}
+
+fn send_frame(
+    outputs: &mut Vec<Output>,
+    notes: &mut Vec<String>,
+    pixels: &[u32],
+    active: &AtomicBool,
+) {
+    outputs.retain_mut(|output| {
+        if !active.load(Ordering::Acquire) {
+            return true;
         }
+        if let Err(e) = (output.send)(pixels) {
+            notes.push(format!("{} 未完成。{e}", output.name));
+            return false;
+        }
+        true
+    });
+}
+
+fn play(
+    mut outputs: Vec<Output>,
+    mut notes: Vec<String>,
+    effect: Effect,
+    leds: u8,
+    active: &AtomicBool,
+    mut live: impl FnMut(String),
+) -> String {
+    // A keyboard-only or memory-only request can have zero strip LEDs.
+    let mut pixels = vec![0; usize::from(leds.max(1))];
+    let mut previous = None;
+    let start = Instant::now();
+    while !outputs.is_empty() && active.load(Ordering::Acquire) {
+        let (phase, next) = tick(effect, start.elapsed().as_millis() as u64);
+        let color = effect.color_at_phase(0., phase);
+        if effect.streams_color() && previous == Some(color) {
+            thread::sleep(next.saturating_sub(start.elapsed()));
+            continue;
+        }
+        pixels.fill(color);
+        if matches!(effect.mode, 4 | GRADIENT) {
+            let len = pixels.len();
+            for (i, pixel) in pixels.iter_mut().enumerate().skip(1) {
+                *pixel = effect.color_at_phase(effect.led_position(i, len), phase);
+            }
+        }
+        let count = outputs.len();
+        send_frame(&mut outputs, &mut notes, &pixels, active);
+        if !active.load(Ordering::Acquire) {
+            break;
+        }
+        if !effect.animated() {
+            notes.extend(outputs.iter().map(|o| format!("{} 已发送", o.name)));
+            return notes.join(" · ");
+        }
+        if outputs.is_empty() {
+            break;
+        }
+        if previous.is_none() || count != outputs.len() {
+            let devices = outputs
+                .iter()
+                .map(|o| o.name.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            let mut status = notes.clone();
+            status.push(format!(
+                "{devices} 正在播放{}",
+                match effect.mode {
+                    1 => "呼吸",
+                    CROSSFADE => "双色渐变",
+                    _ => "",
+                }
+            ));
+            live(status.join(" · "));
+        }
+        previous = Some(color);
+        thread::sleep(next.saturating_sub(start.elapsed()));
+    }
+    if !active.load(Ordering::Acquire) {
+        notes.push("已停止发送，灯光可能保留最后一帧".into());
     }
     notes.join(" · ")
+}
+
+fn memory_frame(effect: Effect) -> dram::Frame {
+    std::array::from_fn(|i| {
+        let pos = effect.led_position(i, dram::LEDS as usize);
+        let [_, r, g, b] = effect.hardware_color(pos, 0.).to_be_bytes();
+        dram::Color([r, g, b])
+    })
+}
+
+fn run(targets: Targets, effect: Effect, active: &AtomicBool, live: impl FnMut(String)) -> String {
+    let mut notes = Vec::new();
+    let mut outputs = Vec::new();
+    if targets.keyboard && active.load(Ordering::Acquire) {
+        if effect.streams_color() {
+            match Keyboard::open() {
+                Ok(keyboard) => outputs.push(Output {
+                    name: "CHERRY".into(),
+                    send: Box::new(move |pixels| keyboard.show(pixels[0])),
+                }),
+                Err(e) => notes.push(format!("CHERRY 未确认。{e}")),
+            }
+        } else if let Some(mode) = effect.keyboard_mode() {
+            notes.push(
+                match rgb::set_keyboard(mode, effect.color, effect.brightness, effect.speed) {
+                    Ok(()) => "CHERRY 已响应".into(),
+                    Err(e) => format!("CHERRY 未确认。{e}"),
+                },
+            );
+        } else {
+            notes.push("CHERRY 不支持此灯效，已跳过".into());
+        }
+    }
+    if targets.strips && active.load(Ordering::Acquire) {
+        match Board::open() {
+            Ok(mut board) => outputs.push(Output {
+                name: if targets.header == 0 {
+                    format!("{} 路 ARGB", board.layout().strips)
+                } else {
+                    format!("ARGB {}", targets.header)
+                },
+                send: Box::new(move |pixels| show(&mut board, targets, pixels)),
+            }),
+            Err(e) => notes.push(format!("ARGB 未完成。{e}")),
+        }
+    }
+    if targets.memory && active.load(Ordering::Acquire) {
+        if !effect.supports_memory() {
+            notes.push("内存不支持此灯效，已跳过".into());
+        } else if !effect.animated() {
+            notes.push(
+                match crate::component("SmbusI801.bin")
+                    .and_then(|path| dram::apply_frame(&path, memory_frame(effect)))
+                {
+                    Ok(()) => "两条内存颜色回读一致".into(),
+                    Err(e) => format!("内存未确认。{e}"),
+                },
+            );
+        } else {
+            match crate::component("SmbusI801.bin").and_then(|path| dram::Memory::open(&path)) {
+                Ok(mut memory) => outputs.push(Output {
+                    name: "两条内存".into(),
+                    send: Box::new(move |pixels| {
+                        let [_, r, g, b] = pixels[0].to_be_bytes();
+                        memory.show(dram::Color([r, g, b]))
+                    }),
+                }),
+                Err(e) => notes.push(format!("内存未确认。{e}")),
+            }
+        }
+    }
+    play(outputs, notes, effect, targets.leds, active, live)
 }
 
 #[derive(Default)]
@@ -158,7 +258,9 @@ fn validate(targets: Targets, effect: Effect) -> io::Result<()> {
         || targets.header > 3
         || targets.leds > 120
         || (targets.strips && targets.leds == 0)
-        || effect.mode > 5
+        || effect.mode > CROSSFADE
+        || effect.is_gradient() != effect.end_color.is_some()
+        || effect.end_color.is_some_and(|color| color > 0xffffff)
         || effect.brightness > 100
         || effect.speed > 100
         || effect.color > 0xffffff
@@ -171,6 +273,213 @@ fn validate(targets: Targets, effect: Effect) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gradient(mode: usize) -> Effect {
+        Effect {
+            mode,
+            color: 0xff0000,
+            end_color: Some(0x0000ff),
+            ..Effect::default()
+        }
+    }
+
+    #[test]
+    fn static_gradient_sends_one_complete_ramp_per_strip() {
+        let effect = gradient(GRADIENT);
+        assert!(!effect.animated());
+        assert!(effect.keyboard_mode().is_none());
+        assert!(effect.supports_memory());
+        for leds in [1, 2, 3, 21, 120] {
+            let out = Output {
+                name: "ARGB".into(),
+                send: Box::new(move |pixels| {
+                    assert_eq!(pixels.len(), leds as usize);
+                    assert_eq!(pixels[0], 0xff0000);
+                    if leds > 1 {
+                        assert_eq!(pixels[leds as usize - 1], 0x0000ff);
+                        assert!(pixels.windows(2).all(|p| p[0] > p[1]));
+                    }
+                    if leds == 3 {
+                        assert_eq!(pixels[1], 0x800080);
+                    }
+                    Ok(())
+                }),
+            };
+            let status = play(
+                vec![out],
+                vec![],
+                effect,
+                leds,
+                &AtomicBool::new(true),
+                |_| panic!(),
+            );
+            assert_eq!(status, "ARGB 已发送");
+        }
+        let frame = memory_frame(effect);
+        assert_eq!(frame[0], dram::Color([255, 0, 0]));
+        assert_eq!(frame[1], dram::Color([219, 0, 36]));
+        assert_eq!(frame[7], dram::Color([0, 0, 255]));
+    }
+
+    #[test]
+    fn crossfade_matches_preview_and_returns_to_a_at_all_speeds() {
+        for speed in 0..=100 {
+            let effect = Effect {
+                speed,
+                brightness: 50,
+                ..gradient(CROSSFADE)
+            };
+            assert!(effect.animated() && effect.streams_color());
+            assert!(effect.keyboard_mode().is_some() && effect.supports_memory());
+            let period = effect.period_ms();
+            for (ms, expected) in [(0, 0x7f0000), (period / 2, 0x00007f), (period, 0x7f0000)] {
+                let (phase, _) = tick(effect, ms);
+                assert_eq!(effect.color_at_phase(0., phase), expected);
+                assert_eq!(effect.hardware_color(1., ms as f32 / 1000.), expected);
+            }
+            assert_eq!(effect.color_at_phase(0., 0.25), 0x400040);
+        }
+    }
+
+    #[test]
+    fn only_gradient_commands_include_the_second_color() {
+        let targets = Targets {
+            keyboard: false,
+            memory: true,
+            strips: false,
+            leds: 0,
+            header: 0,
+        };
+        for mode in 0..=CROSSFADE {
+            let command = gradient(mode).apply(targets);
+            let json = serde_json::to_string(&command).unwrap();
+            assert_eq!(
+                json.contains("end_color"),
+                matches!(mode, GRADIENT | CROSSFADE)
+            );
+            let Command::Apply(t, e) = serde_json::from_str(&json).unwrap() else {
+                panic!()
+            };
+            assert!(validate(t, e).is_ok());
+            if e.is_gradient() {
+                assert_eq!(e.end_color, Some(0x0000ff));
+            }
+        }
+    }
+
+    #[test]
+    fn breathing_clock_hits_both_extremes_at_every_speed() {
+        for speed in 0..=100 {
+            let effect = Effect {
+                mode: 1,
+                speed,
+                brightness: 50,
+                color: 0x804020,
+                ..Effect::default()
+            };
+            assert!(effect.supports_memory());
+            assert!(matches!(
+                effect.keyboard_mode(),
+                Some(rgb::KeyboardMode::Static)
+            ));
+            let period = effect.period_ms();
+            let mut ms = 0;
+            let mut dark = false;
+            while ms < period {
+                let (phase, next) = tick(effect, ms);
+                let color = effect.color_at_phase(0., phase);
+                assert_eq!(color, effect.color_at_phase(1., phase));
+                if ms == 0 {
+                    assert_eq!(color, 0x402010);
+                }
+                if ms == period / 2 {
+                    assert_eq!(color, 0);
+                    dark = true;
+                }
+                assert_eq!(phase, tick(effect, ms + period * 1_000_000).0);
+                let deadline = next.as_millis() as u64;
+                assert!((ms + 1..=ms + 80).contains(&deadline));
+                ms = deadline;
+            }
+            assert!(dark);
+            assert_eq!(ms, period);
+            assert_eq!(tick(effect, ms).0, 0.);
+        }
+    }
+
+    #[test]
+    fn breathing_sends_the_same_frame_and_survives_a_failed_device() {
+        use std::{cell::RefCell, rc::Rc};
+        let active = Arc::new(AtomicBool::new(true));
+        let frames = Rc::new(RefCell::new([vec![], vec![], vec![]]));
+        let outputs = ["CHERRY", "ARGB", "内存"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let frames = frames.clone();
+                let active = active.clone();
+                Output {
+                    name: name.into(),
+                    send: Box::new(move |pixels| {
+                        assert_eq!(pixels, &[pixels[0]; 20]);
+                        let mut frames = frames.borrow_mut();
+                        frames[i].push(pixels[0]);
+                        if i == 1 && frames[i].len() == 2 {
+                            return Err(io::Error::other("断开"));
+                        }
+                        if i == 2 && frames[i].len() == 3 {
+                            active.store(false, Ordering::Release);
+                        }
+                        Ok(())
+                    }),
+                }
+            })
+            .collect();
+        let mut status = String::new();
+        let effect = Effect {
+            mode: 1,
+            speed: 100,
+            ..Effect::default()
+        };
+        let result = play(outputs, vec![], effect, 20, &active, |note| status = note);
+        let frames = frames.borrow();
+        assert_eq!(frames[0].len(), 3);
+        assert_eq!(frames[0], frames[2]);
+        assert_eq!(frames[1], frames[0][..2]);
+        assert!(status.contains("CHERRY、内存 正在播放呼吸"));
+        assert!(result.contains("断开"));
+        assert!(result.contains("已停止"));
+    }
+
+    #[test]
+    fn breathing_without_strips_uses_one_color_and_stops_on_last_error() {
+        let output = Output {
+            name: "内存".into(),
+            send: Box::new(|pixels| {
+                assert_eq!(pixels, &[0xff4400]);
+                Err(io::Error::other("回读失败"))
+            }),
+        };
+        let effect = Effect {
+            mode: 1,
+            ..Effect::default()
+        };
+        let result = play(
+            vec![output],
+            vec![],
+            effect,
+            0,
+            &AtomicBool::new(true),
+            |_| panic!(),
+        );
+        assert!(result.contains("回读失败"));
+        for mode in 0..=5 {
+            assert_eq!(
+                Effect { mode, ..effect }.supports_memory(),
+                matches!(mode, 0 | 1 | 5)
+            );
+        }
+    }
 
     #[test]
     fn rejects_out_of_range_device_requests_before_any_io() {
@@ -201,7 +510,19 @@ mod tests {
             assert!(validate(invalid, effect).is_err());
         }
         for invalid in [
-            Effect { mode: 6, ..effect },
+            Effect {
+                mode: CROSSFADE + 1,
+                ..effect
+            },
+            Effect {
+                mode: GRADIENT,
+                ..effect
+            },
+            Effect {
+                mode: CROSSFADE,
+                end_color: Some(0x1000000),
+                ..effect
+            },
             Effect {
                 color: 0x1000000,
                 ..effect

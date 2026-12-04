@@ -347,7 +347,7 @@ impl Telemetry {
         let command = if self.lighting_running {
             Command::Stop
         } else if targets.memory || targets.strips || targets.keyboard {
-            Command::Apply(targets, effect)
+            effect.apply(targets)
         } else {
             self.lighting_note = "请先选择同步设备".into();
             return;

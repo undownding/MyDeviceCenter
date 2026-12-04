@@ -488,7 +488,7 @@ impl Desktop {
                     .h(px(PREVIEW_HEIGHT))
                     .justify_around()
                     .px(px(8.))
-                    .child(self.mini_keyboard(if small { 79. } else { 134. }))
+                    .child(self.mini_keyboard(if small { 79. } else { 134. }, 0.))
                     .child(
                         col()
                             .gap(px(8.))

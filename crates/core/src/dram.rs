@@ -210,7 +210,8 @@ fn identity(bus: &impl EneRead, addr: u8) -> io::Result<Identity> {
 
 // The two XPG modules use V1 channel metadata but V2 direct colors.
 const FIRMWARE: &[u8; 15] = b"AUDA0-E6K5-0101";
-const LEDS: u8 = 8;
+pub const LEDS: u8 = 8;
+pub type Frame = [Color; LEDS as usize];
 const ZONE: u8 = 0x05;
 
 fn inspect(bus: &impl EneRead, addr: u8) -> io::Result<(bool, String)> {
@@ -273,12 +274,15 @@ fn find_pair(bus: &impl EneRead, log: &mut impl io::Write) -> io::Result<[u8; 2]
     })
 }
 
-fn set_pair(bus: &impl Ene, Color([r, g, b]): Color) -> io::Result<()> {
-    let pair = find_pair(bus, &mut io::sink())?;
-    let bytes = [r, b, g].repeat(LEDS as usize);
+fn show_pair(bus: &impl Ene, pair: [u8; 2], colors: Frame, initialize: bool) -> io::Result<()> {
+    let bytes = colors.into_iter().flat_map(|Color([r, g, b])| [r, b, g]);
     for addr in pair {
-        for (i, &byte) in bytes.iter().enumerate() {
+        for (i, byte) in bytes.clone().enumerate() {
             bus.write(addr, 0x8100 + i as u16, byte)?;
+        }
+        // Once direct mode is verified, the live color registers suffice.
+        if !initialize {
+            continue;
         }
         bus.write(addr, 0x8020, 1)?;
         bus.write(addr, 0x80a0, 1)?;
@@ -287,7 +291,7 @@ fn set_pair(bus: &impl Ene, Color([r, g, b]): Color) -> io::Result<()> {
                 "内存 0x{addr:02X} 灯效模式回读不匹配"
             )));
         }
-        for (i, &byte) in bytes.iter().enumerate() {
+        for (i, byte) in bytes.clone().enumerate() {
             let reg = 0x8100 + i as u16;
             let actual = bus.read(addr, reg)?;
             if actual != byte {
@@ -300,7 +304,7 @@ fn set_pair(bus: &impl Ene, Color([r, g, b]): Color) -> io::Result<()> {
     Ok(())
 }
 
-fn with_bus<T>(module: &Path, run: impl FnOnce(&Bus) -> io::Result<T>) -> io::Result<T> {
+fn open_bus(module: &Path) -> io::Result<(Bus, Lease)> {
     #[derive(serde::Deserialize)]
     struct Dimm {
         #[serde(rename = "PartNumber")]
@@ -318,7 +322,7 @@ fn with_bus<T>(module: &Path, run: impl FnOnce(&Bus) -> io::Result<T>) -> io::Re
         return Err(io::Error::other("内存型号与目标配置不匹配"));
     }
     rgb::available()?;
-    let _lease = Lease::smbus().map_err(|e| io::Error::other(format!("SMBus 互斥锁。{e}")))?;
+    let lease = Lease::smbus().map_err(|e| io::Error::other(format!("SMBus 互斥锁。{e}")))?;
     let bus =
         Bus::open(module).map_err(|e| io::Error::other(format!("无法载入 I801 模块。{e}")))?;
     rgb::available()?;
@@ -330,21 +334,61 @@ fn with_bus<T>(module: &Path, run: impl FnOnce(&Bus) -> io::Result<T>) -> io::Re
             pci >> 16
         )));
     }
-    run(&bus)
+    Ok((bus, lease))
 }
 
-/// One solid color for the matched pair. No long-running SMBus animation loop.
+/// Retain the validated controller and pair, but yield the shared SMBus between frames.
+pub struct Memory {
+    bus: Bus,
+    pair: [u8; 2],
+    initialized: bool,
+}
+
+impl Memory {
+    pub fn open(module: &Path) -> io::Result<Self> {
+        let (bus, _lease) = open_bus(module)?;
+        let pair = find_pair(&bus, &mut io::sink())?;
+        Ok(Self {
+            bus,
+            pair,
+            initialized: false,
+        })
+    }
+
+    pub fn show(&mut self, color: Color) -> io::Result<()> {
+        let _lease = Lease::smbus()?;
+        rgb::available()?;
+        show_pair(
+            &self.bus,
+            self.pair,
+            [color; LEDS as usize],
+            !self.initialized,
+        )?;
+        self.initialized = true;
+        Ok(())
+    }
+}
+
 pub fn apply(module: &Path, color: Color) -> io::Result<()> {
-    with_bus(module, |bus| set_pair(bus, color))
+    apply_frame(module, [color; LEDS as usize])
+}
+
+pub fn apply_frame(module: &Path, colors: Frame) -> io::Result<()> {
+    let (bus, _lease) = open_bus(module)?;
+    set_pair(&bus, colors)
+}
+
+fn set_pair(bus: &impl Ene, colors: Frame) -> io::Result<()> {
+    let pair = find_pair(bus, &mut io::sink())?;
+    show_pair(bus, pair, colors, true)
 }
 
 /// Diagnose the target B860M without changing RGB settings. ENE register reads
 /// still require a bus write to select the register after signature validation.
 pub fn probe(module: &Path, log: &mut impl io::Write) -> io::Result<()> {
-    with_bus(module, |bus| {
-        writeln!(log, "I801 PCI 8086:7F23")?;
-        find_pair(bus, log).map(|_| ())
-    })
+    let (bus, _lease) = open_bus(module)?;
+    writeln!(log, "I801 PCI 8086:7F23")?;
+    find_pair(&bus, log).map(|_| ())
 }
 
 #[cfg(test)]
@@ -461,10 +505,32 @@ mod tests {
                 devices,
                 ..Default::default()
             };
-            assert!(set_pair(&bus, Color([255, 68, 0])).is_err());
+            assert!(set_pair(&bus, [Color([255, 68, 0]); 8]).is_err());
             assert!(bus.writes.borrow().is_empty());
         }
     }
+    #[test]
+    fn subsequent_frames_only_write_live_colors_for_the_verified_pair() {
+        let bus = Mock {
+            devices: vec![0x71, 0x73],
+            ..Default::default()
+        };
+        let pair = find_pair(&bus, &mut io::sink()).unwrap();
+        show_pair(&bus, pair, [Color([1, 2, 3]); 8], true).unwrap();
+        for color in [Color([0, 0, 0]), Color([10, 20, 30])] {
+            bus.writes.borrow_mut().clear();
+            show_pair(&bus, pair, [color; 8], false).unwrap();
+            let writes = bus.writes.borrow();
+            assert_eq!(writes.len(), 48);
+            let [r, g, b] = color.0;
+            for addr in pair {
+                for i in 0..24 {
+                    assert_eq!(writes[&(addr, 0x8100 + i)], [r, b, g][i as usize % 3]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn both_dimms_receive_rbg_and_require_matching_readback() {
         let mut bus = Mock {
@@ -474,7 +540,7 @@ mod tests {
         let color = Color::parse("FF4400").unwrap();
         assert_eq!(color.hex(), "FF4400");
         assert!(Color::parse("FF4400FF").is_none());
-        set_pair(&bus, color).unwrap();
+        set_pair(&bus, [color; 8]).unwrap();
         for a in [0x71, 0x73] {
             let writes = bus.writes.borrow();
             assert_eq!(writes[&(a, 0x8100)], 255);
@@ -485,6 +551,30 @@ mod tests {
             assert_eq!(writes.len(), 2 * (8 * 3 + 2));
         }
         bus.mismatch = true;
-        assert!(set_pair(&bus, color).is_err());
+        assert!(set_pair(&bus, [color; 8]).is_err());
+    }
+
+    #[test]
+    fn both_dimms_receive_each_gradient_pixel_in_rbg_order() {
+        let bus = Mock {
+            devices: vec![0x71, 0x73],
+            ..Default::default()
+        };
+        let colors = std::array::from_fn(|i| Color([i as u8, 99, 200 - i as u8]));
+        set_pair(&bus, colors).unwrap();
+        let writes = bus.writes.borrow();
+        for addr in [0x71, 0x73] {
+            for (i, Color([r, g, b])) in colors.into_iter().enumerate() {
+                let reg = 0x8100 + 3 * i as u16;
+                assert_eq!(
+                    [
+                        writes[&(addr, reg)],
+                        writes[&(addr, reg + 1)],
+                        writes[&(addr, reg + 2)]
+                    ],
+                    [r, b, g]
+                );
+            }
+        }
     }
 }

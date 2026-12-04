@@ -1,5 +1,5 @@
 use super::*;
-use mdc_service::lighting::{Effect, Targets, scale};
+use mdc_service::lighting::{CROSSFADE, Effect, GRADIENT, Targets, scale};
 fn preview(effect: Effect, pos: f32, time: f32) -> u32 {
     if effect.mode == 5 {
         LINE
@@ -7,14 +7,23 @@ fn preview(effect: Effect, pos: f32, time: f32) -> u32 {
         effect.hardware_color(pos, time)
     }
 }
-const EFFECTS: [(&str, &str); 6] = [
+const EFFECTS: [(&str, &str); 7] = [
     ("恒亮", "solid"),
     ("呼吸", "pulse"),
     ("闪烁", "flash"),
     ("彩色循环", "cycle"),
     ("彩虹", "rainbow"),
     ("关闭", "off"),
+    ("渐变", "gradient"),
 ];
+
+fn effect_name(e: Effect) -> &'static str {
+    match e.mode {
+        GRADIENT => "沿灯珠渐变",
+        CROSSFADE => "往返变色",
+        mode => EFFECTS[mode].0,
+    }
+}
 pub const SWATCH: [u32; 8] = [
     RED, 0xff8619, 0xffd400, 0x3ff5ae, 0x12e1ed, 0x4966ff, 0xbc43fe, 0xffffff,
 ];
@@ -27,6 +36,7 @@ pub struct Lights {
     header: u8,
     shared: Effect,
     local: Effect,
+    edit_b: bool,
     per_key: bool,
     paint: Paint,
     undo: Vec<Paint>,
@@ -39,6 +49,7 @@ impl Default for Lights {
             header: 0,
             shared: Effect::default(),
             local: Effect::default(),
+            edit_b: false,
             per_key: false,
             paint: [None; 87],
             undo: Vec::new(),
@@ -56,7 +67,31 @@ impl Lights {
     fn detach(&mut self) {
         if self.sync[1] {
             self.local = self.shared;
+            if self.local.mode == GRADIENT {
+                self.local.mode = CROSSFADE;
+            }
             self.sync[1] = false;
+        }
+    }
+    fn edit(&mut self, keyboard: bool) -> &mut Effect {
+        if keyboard {
+            self.detach();
+            &mut self.local
+        } else {
+            &mut self.shared
+        }
+    }
+    fn set_color(&mut self, keyboard: bool, color: u32) {
+        let paint = keyboard && self.per_key;
+        let edit_b = self.edit_b && !paint;
+        let effect = self.edit(keyboard);
+        if edit_b && effect.is_gradient() {
+            effect.end_color = Some(color);
+        } else {
+            effect.color = color;
+        }
+        if !paint && matches!(effect.mode, 3..=5) {
+            effect.mode = 0
         }
     }
     fn toggle(&mut self, i: usize) {
@@ -80,6 +115,8 @@ impl Lights {
     fn key_color(&self, i: usize, pos: f32, t: f32) -> u32 {
         if self.per_key {
             self.paint[i].map_or(0x484950, |c| scale(c, self.local.brightness as f32 / 100.))
+        } else if self.keyboard().keyboard_mode().is_none() {
+            LINE
         } else {
             preview(self.keyboard(), pos, t)
         }
@@ -130,22 +167,12 @@ fn layout() -> Vec<Key> {
 
 impl Desktop {
     pub fn edit_effect(&mut self) -> &mut Effect {
-        if self.page == Page::Keyboard {
-            self.lights.detach();
-            &mut self.lights.local
-        } else {
-            &mut self.lights.shared
-        }
+        self.lights.edit(self.page == Page::Keyboard)
     }
     pub fn set_color(&mut self, color: u32) {
-        let paint = self.page == Page::Keyboard && self.lights.per_key;
-        let effect = self.edit_effect();
-        effect.color = color;
-        if !paint && effect.mode >= 3 {
-            effect.mode = 0
-        }
+        self.lights.set_color(self.page == Page::Keyboard, color);
     }
-    pub fn mini_keyboard(&self, w: f32) -> Div {
+    pub fn mini_keyboard(&self, w: f32, t: f32) -> Div {
         let unit = w / 19.7;
         let mut kb = div()
             .relative()
@@ -156,7 +183,7 @@ impl Desktop {
             .border_1()
             .border_color(rgb(0x55555c));
         for (i, key) in layout().iter().enumerate() {
-            let color = self.lights.key_color(i, key.x / 19., 0.);
+            let color = self.lights.key_color(i, key.x / 19., t);
             kb = kb.child(
                 div()
                     .absolute()
@@ -171,12 +198,12 @@ impl Desktop {
         }
         kb
     }
-    fn device(&self, i: usize, w: f32) -> Div {
+    fn device(&self, i: usize, w: f32, t: f32) -> Div {
         let art = row().justify_center().h(px(w)).w_full();
         if i == 0 {
             art.child(self.board_art(w))
         } else if i == 1 {
-            art.child(self.mini_keyboard(w * 1.55))
+            art.child(self.mini_keyboard(w * 1.55, t))
         } else {
             art.child(icon("ram", w * 0.7, MUTED))
         }
@@ -193,14 +220,20 @@ impl Desktop {
                 .child(tab("CHERRY 键盘", false, cx, |s| s.page = Page::Keyboard)),
         )
     }
-    fn led(&self, t: f32) -> Div {
-        let mut strip = row().w_full().h(px(3.));
-        for i in 0..30 {
-            strip = strip.child(div().flex_1().h_full().bg(rgb(preview(
-                self.lights.shared,
-                i as f32 / 30.,
-                t,
-            ))))
+    fn led(&self, device: usize, t: f32) -> Div {
+        let e = self.lights.shared;
+        let mut strip = row().w_full().h(px(if e.is_gradient() { 8. } else { 3. }));
+        let count = match device {
+            1 if e.keyboard_mode().is_none() => return strip.bg(rgb(LINE)),
+            2 if !e.supports_memory() => return strip.bg(rgb(LINE)),
+            0 if e.mode == GRADIENT => self.lights.leds as usize,
+            2 if e.mode == GRADIENT => mdc_core::dram::LEDS as usize,
+            _ if e.mode == 4 => 30,
+            _ => 1,
+        };
+        for i in 0..count {
+            let color = preview(e, e.led_position(i, count), t);
+            strip = strip.child(div().flex_1().h_full().bg(rgb(color)));
         }
         strip
     }
@@ -255,14 +288,14 @@ impl Desktop {
                             )
                             .child(label(format!("{} · {}", DEVICES[i], status[i]), 13., MUTED)),
                     )
-                    .child(self.device(i, (w * 0.14).min(154.)))
+                    .child(self.device(i, (w * 0.14).min(154.), 0.))
                     .child(div().my(px(22.)).child(label(
                         models[i].to_owned(),
                         if w < 950. { 12. } else { 15. },
                         TEXT,
                     )))
                     .child(if checked {
-                        self.led(0.)
+                        self.led(i, 0.)
                     } else {
                         div().w_full().h(px(3.)).bg(rgb(LINE))
                     }),
@@ -305,7 +338,7 @@ impl Desktop {
                     .gap(px(14.))
                     .child(icon("ram", 26., MUTED))
                     .child(label("内存 RGB", 15., TEXT))
-                    .child(label("仅恒亮和关闭。服务通过 PawnIO 调色，并核对两条内存的颜色。", 13., MUTED)),
+                    .child(label("支持恒亮、呼吸、双色渐变和关闭。服务通过 PawnIO 控制两条内存。", 13., MUTED)),
             )
             .child(
                 row()
@@ -316,7 +349,7 @@ impl Desktop {
                     .child(label(
                         format!(
                             "{} · 亮度 {}%",
-                            EFFECTS[l.shared.mode].0, l.shared.brightness
+                            effect_name(l.shared), l.shared.brightness
                         ),
                         14.,
                         MUTED,
@@ -344,25 +377,86 @@ impl Desktop {
 
     fn modes(&self, e: Effect, cx: &mut Context<Self>) -> Div {
         let mut modes = row().w_full().gap(px(3.));
-        for (i, (name, glyph)) in EFFECTS.iter().copied().enumerate() {
+        for i in [0, 1, 2, 3, 4, GRADIENT, 5] {
+            let (name, glyph) = EFFECTS[i];
             if self.page == Page::Keyboard && i == 2 {
                 continue;
             }
-            let selected = e.mode == i;
+            let mode = if i == GRADIENT
+                && (self.page == Page::Keyboard
+                    || self.lights.sync == [false, true, false]
+                    || e.mode == CROSSFADE)
+            {
+                CROSSFADE
+            } else {
+                i
+            };
+            let selected = e.mode == mode;
             modes = modes.child(
-                tap(("effect", i), cx, move |s| s.edit_effect().mode = i)
-                    .flex_1()
-                    .h(px(101.))
-                    .gap(px(12.))
-                    .flex_col()
-                    .justify_center()
-                    .child(icon(glyph, 36., if selected { RED } else { MUTED }))
-                    .child(label(name, 13., if selected { RED_LIGHT } else { MUTED })),
+                tap(("effect", i), cx, move |s| {
+                    s.lights.edit_b = false;
+                    s.edit_effect().mode = mode;
+                })
+                .flex_1()
+                .h(px(101.))
+                .gap(px(12.))
+                .flex_col()
+                .justify_center()
+                .child(icon(glyph, 36., if selected { RED } else { MUTED }))
+                .child(label(name, 13., if selected { RED_LIGHT } else { MUTED })),
             );
         }
         modes
     }
+    fn gradient_controls(&self, e: Effect, cx: &mut Context<Self>) -> Div {
+        let mut controls = col().gap(px(10.));
+        if self.page != Page::Keyboard {
+            let mut options = row().gap(px(6.));
+            for (mode, name) in [(GRADIENT, "沿灯珠渐变"), (CROSSFADE, "往返变色")] {
+                options = options.child(
+                    btn(name, cx, move |s| s.edit_effect().mode = mode)
+                        .flex_1()
+                        .when(e.mode == mode, |d| {
+                            d.border_color(rgb(RED)).text_color(rgb(RED_LIGHT))
+                        }),
+                );
+            }
+            controls = controls.child(options);
+        }
+        let mut ends = row().gap(px(6.));
+        for (is_b, name, color) in [(false, "颜色 A", e.color), (true, "颜色 B", e.color_b())] {
+            ends = ends.child(
+                tap(name, cx, move |s| s.lights.edit_b = is_b)
+                    .flex_1()
+                    .justify_center()
+                    .gap(px(8.))
+                    .h(px(34.))
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(rgb(if is_b == self.lights.edit_b {
+                        RED
+                    } else {
+                        LINE
+                    }))
+                    .child(div().w(px(36.)).h(px(16.)).rounded(px(2.)).bg(rgb(color)))
+                    .child(label(name, 13., TEXT)),
+            );
+        }
+        controls.child(ends).child(
+            div()
+                .h(px(6.))
+                .rounded(px(3.))
+                .bg(gradient(e.color, e.color_b())),
+        )
+    }
+
     fn inspector(&self, e: Effect, painting: bool, cx: &mut Context<Self>) -> Div {
+        let show_gradient = !painting && e.is_gradient();
+        let color = if show_gradient && self.lights.edit_b {
+            e.color_b()
+        } else {
+            e.color
+        };
         let mut colors = row().justify_between();
         for (i, c) in SWATCH.into_iter().enumerate() {
             colors = colors.child(
@@ -371,7 +465,7 @@ impl Desktop {
                     .size(px(26.))
                     .rounded(px(4.))
                     .border_1()
-                    .border_color(rgb(if e.color == c { TEXT } else { LINE }))
+                    .border_color(rgb(if color == c { TEXT } else { LINE }))
                     .child(div().size(px(20.)).rounded(px(2.)).bg(rgb(c))),
             );
         }
@@ -383,6 +477,7 @@ impl Desktop {
                     .justify_between()
                     .child(heading("灯效设置"))
                     .child(link("恢复默认值", cx, |s| {
+                        s.lights.edit_b = false;
                         *s.edit_effect() = Effect::default();
                         if s.page == Page::Keyboard {
                             s.lights.paint = [None; 87];
@@ -391,18 +486,21 @@ impl Desktop {
                         }
                     })),
             )
+            .when(show_gradient, |panel| {
+                panel.child(self.gradient_controls(e, cx))
+            })
             .child(colors)
             .child(
                 tap("custom-color", cx, move |s| {
-                    s.picker = Some(picker::Picker::new(e.color, s.palette))
+                    s.picker = Some(picker::Picker::new(color, s.palette))
                 })
                 .gap(px(12.))
                 .h(px(34.))
                 .px(px(8.))
                 .border_1()
                 .border_color(rgb(LINE))
-                .child(div().w(px(42.)).h(px(17.)).bg(rgb(e.color)))
-                .child(format!("#{:06X}", e.color))
+                .child(div().w(px(42.)).h(px(17.)).bg(rgb(color)))
+                .child(format!("#{color:06X}"))
                 .child(div().flex_1())
                 .child(label("自定义颜色", 13., MUTED))
                 .child(icon("go", 12., MUTED)),
@@ -416,7 +514,7 @@ impl Desktop {
                 cx,
             ));
         }
-        if !painting && (1..5).contains(&e.mode) {
+        if !painting && e.animated() {
             panel = panel.child(slider(
                 "速度",
                 Drag::Speed,
@@ -426,6 +524,15 @@ impl Desktop {
             ));
         }
         let running = self.data.lighting_running;
+        if !running
+            && !painting
+            && e.streams_color()
+            && (self.page == Page::Keyboard || self.lights.sync[1])
+        {
+            panel = panel.child(div().text_size(px(12.)).text_color(rgb(0xffc48a)).child(
+                "此灯效会持续向 CHERRY 发送颜色。键盘可能自动保存设置，频繁写入有磨损风险。",
+            ));
+        }
         if self.page != Page::Keyboard {
             let targets = Targets {
                 keyboard: self.lights.sync[1],
@@ -456,8 +563,8 @@ impl Desktop {
                     ));
             }
             if targets.memory {
-                let hint = if e.animated() {
-                    "内存仅支持恒亮与关闭，本次将跳过"
+                let hint = if !e.supports_memory() {
+                    "内存不支持此灯效，本次将跳过"
                 } else {
                     "内存调色需要服务和 PawnIO，无需开启主板监控"
                 };
@@ -488,10 +595,10 @@ impl Desktop {
                 ))
                 .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
                     if self.data.lighting_note.is_empty() {
-                        if targets.strips && self.data.lighting_busy() {
+                        if (targets.strips || targets.memory) && self.data.lighting_busy() {
                             "LightingService 正在运行，主板和内存将跳过。".to_owned()
                         } else if targets.keyboard && e.keyboard_mode().is_none() {
-                            "CHERRY 不支持闪烁，应用时将跳过键盘。".to_owned()
+                            "CHERRY 不支持此灯效，应用时将跳过键盘。".to_owned()
                         } else {
                             "退出桌面后服务会继续播放动画。".to_owned()
                         }
@@ -503,7 +610,7 @@ impl Desktop {
         panel
     }
     fn animation(&self, e: Effect, win: &Window) -> f32 {
-        if self.picker.is_none() && (1..5).contains(&e.mode) && win.is_window_active() {
+        if self.picker.is_none() && e.animated() && win.is_window_active() {
             win.request_animation_frame();
         }
         self.started.elapsed().as_secs_f32()
@@ -522,9 +629,17 @@ impl Desktop {
                         .items_center()
                         .pt(px(15.))
                         .bg(rgb(PANEL))
-                        .child(self.device(i, ((w - 368.) / 6.).min(110.)))
-                        .child(label(*kind, 13., MUTED))
-                        .child(self.led(t)),
+                        .child(self.device(i, ((w - 368.) / 6.).min(110.), t))
+                        .child(label(
+                            if i == 1 && e.keyboard_mode().is_none() {
+                                "CHERRY · 跳过"
+                            } else {
+                                *kind
+                            },
+                            13.,
+                            MUTED,
+                        ))
+                        .child(self.led(i, t)),
                 );
             }
         }
@@ -542,7 +657,16 @@ impl Desktop {
                     .child(heading("同步预览"))
                     .child(link("选择设备", cx, |s| s.page = Page::Sync)),
             )
-            .child(previews);
+            .child(previews)
+            .when(e.is_gradient(), |d| {
+                d.child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(
+                    if e.mode == GRADIENT {
+                        "每路灯珠从 A 排到 B，只有一颗时显示 A。CHERRY 仅支持整盘往返变色。"
+                    } else {
+                        "整组灯光从 A 渐变到 B，再回到 A。速度控制往返周期。"
+                    },
+                ))
+            });
         col().gap(px(37.)).child(self.tabs(cx)).child(
             row()
                 .items_start()
@@ -678,7 +802,7 @@ impl Desktop {
                 );
             }
             let hint = if !running && e.keyboard_mode().is_none() {
-                "同步灯效为闪烁，键盘不支持。请选择其他灯效。"
+                "键盘不支持当前同步灯效。选择渐变可使用整盘往返变色。"
             } else if !self.data.lighting_note.is_empty() {
                 &self.data.lighting_note
             } else if l.sync[1] {
@@ -772,6 +896,27 @@ mod tests {
         assert_eq!(e.hardware_color(0., 0.), 0xff4400);
         assert_eq!(e.hardware_color(1., 65.), 0xff4400);
         assert_eq!(Lights::default().sync, [true, true, false]);
+    }
+    #[test]
+    fn gradient_endpoints_are_independent_and_keyboard_edits_are_local() {
+        let mut lights = Lights::default();
+        lights.shared.mode = GRADIENT;
+        lights.set_color(false, 0x112233);
+        lights.edit_b = true;
+        lights.set_color(false, 0xaabbcc);
+        assert_eq!(lights.shared.mode, GRADIENT);
+        assert_eq!(preview(lights.shared, 0., 0.), 0x112233);
+        assert_eq!(preview(lights.shared, 1., 0.), 0xaabbcc);
+        assert_eq!(lights.key_color(0, 0., 0.), LINE);
+        lights.set_color(true, 0x445566);
+        assert_eq!(lights.keyboard().mode, CROSSFADE);
+        assert_eq!(lights.keyboard().color_b(), 0x445566);
+        assert_eq!(lights.shared.color_b(), 0xaabbcc);
+        lights.per_key = true;
+        lights.set_color(true, 0xffffff);
+        lights.paint(&[0]);
+        assert_eq!(lights.paint[0], Some(0xffffff));
+        assert_eq!(lights.keyboard().color_b(), 0x445566);
     }
     #[test]
     fn tkl_is_complete() {
