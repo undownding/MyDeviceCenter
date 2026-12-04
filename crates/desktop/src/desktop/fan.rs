@@ -16,6 +16,51 @@ const PRESETS: [[u8; 8]; 4] = [
 ];
 type Curve = [(u8, u8); 8];
 
+const Y_AXIS_WIDTH: f32 = 36.;
+const TICK_WIDTH: f32 = 32.;
+const TICK_HEIGHT: f32 = 18.;
+
+struct FanLayout {
+    compact: bool,
+    page_gap: f32,
+    column_gap: f32,
+    chart_gap: f32,
+    side: f32,
+    panel_width: f32,
+}
+
+impl FanLayout {
+    fn new(w: f32, h: f32) -> Self {
+        let compact = w < 940. || h < 700.;
+        // Scale spacing continuously so crossing the compact breakpoint never shrinks the plot.
+        let chart_gap = (h * 0.012).clamp(8., 10.);
+        let page_gap = 2. * chart_gap;
+        let column_gap = (w * 0.027).clamp(20., 32.);
+        let min_panel = (w * 0.22).clamp(192., 220.);
+        let header = 32. + 44. + 2. * page_gap;
+        // Tabs, PWM readout, half a tick above and below the plot, x labels and footer.
+        let chart_labels = 36. + 20. + 3. * TICK_HEIGHT + 4. * chart_gap;
+        let available_h = h - 2. * PAGE_PADDING_Y - header - chart_labels;
+        let available_w = w - 2. * column_gap - Y_AXIS_WIDTH - TICK_WIDTH / 2.;
+        let side = available_h
+            .min(available_w - 2. * min_panel)
+            .floor()
+            .max(240.);
+        Self {
+            compact,
+            page_gap,
+            column_gap,
+            chart_gap,
+            side,
+            panel_width: ((available_w - side) / 2.).min(300.),
+        }
+    }
+
+    fn chart_width(&self) -> f32 {
+        Y_AXIS_WIDTH + self.side + TICK_WIDTH / 2.
+    }
+}
+
 // Both views keep the original order of other devices (including multiple GPUs).
 pub(super) fn display_order(name: &str) -> (u8, u32) {
     match name {
@@ -337,11 +382,12 @@ impl Desktop {
         let f = &self.fan;
         let c = f.channel();
         let temp = self.data.sensors().and_then(|s| s.cpu_package_c);
-        let compact = w < 940. || h < 700.;
+        let layout = FanLayout::new(w, h);
+        let compact = layout.compact;
         let mut channels = col()
             .gap(px(4.))
             .flex_none()
-            .w(px(if compact { 192. } else { 216. }))
+            .w(px(layout.panel_width))
             .child(
                 row()
                     .h(px(36.))
@@ -359,7 +405,7 @@ impl Desktop {
                 })
                 .gap(px(if compact { 5. } else { 8. }))
                 .px(px(if compact { 6. } else { 10. }))
-                .h(px(if compact { 34. } else { 38. }))
+                .h(px(if compact { 34. } else { 44. }))
                 .border_l_2()
                 .border_color(transparent_black())
                 .when(active, |d| d.bg(rgb(0x302026)).border_color(rgb(RED)))
@@ -386,11 +432,10 @@ impl Desktop {
         }
         let node = f.node;
         let (x, y) = c.points[node];
-        let height = (h - 348.).clamp(210., 364.).min(w * 0.32).round();
         let chart = col()
-            .flex_1()
-            .min_w_0()
-            .gap(px(10.))
+            .flex_none()
+            .w(px(layout.chart_width()))
+            .gap(px(layout.chart_gap))
             .child(
                 row()
                     .child(tab("智能模式", !c.fixed, cx, |s| {
@@ -416,10 +461,12 @@ impl Desktop {
             )
             .child(
                 row()
-                    .gap(px(12.))
                     .child(
                         col()
-                            .h(px(height + 16.))
+                            .w(px(Y_AXIS_WIDTH))
+                            .pr(px(12.))
+                            .items_end()
+                            .h(px(layout.side + TICK_HEIGHT))
                             .justify_between()
                             .children((0..=5).rev().map(|i| label((i * 20).to_string(), 12., DIM))),
                     )
@@ -427,15 +474,19 @@ impl Desktop {
                         widgets::surface(Drag::Curve, cx, move |b, win| {
                             plot(b, win, c, node, temp)
                         })
-                        .flex_1()
-                        .h(px(height)),
+                        .flex_none()
+                        .size(px(layout.side)),
                     ),
             )
             .child(
                 row()
-                    .ml(px(33.))
+                    .ml(px(Y_AXIS_WIDTH - TICK_WIDTH / 2.))
                     .justify_between()
-                    .children((0..=5).map(|i| label(format!("{}°", i * 20), 12., DIM))),
+                    .children((0..=5).map(|i| {
+                        label(format!("{}°", i * 20), 12., DIM)
+                            .w(px(TICK_WIDTH))
+                            .text_center()
+                    })),
             )
             .child(
                 row()
@@ -458,9 +509,9 @@ impl Desktop {
                     )),
             );
         let mut params = col()
-            .w(px(if compact { 200. } else { 220. }))
+            .w(px(layout.panel_width))
             .flex_none()
-            .gap(px(if compact { 10. } else { 14. }))
+            .gap(px(if compact { 10. } else { 18. }))
             .child(row().h(px(36.)).child(heading("转速反馈")))
             .child(
                 row()
@@ -553,8 +604,11 @@ impl Desktop {
                     .child("反馈中断，已停止调节。"),
             );
         }
-        col()
-            .gap(px(if compact { 16. } else { 20. }))
+        let panel_span = layout.panel_width + layout.column_gap;
+        let preset_width = panel_span + layout.chart_width();
+        let page = col()
+            .w(px(preset_width + panel_span))
+            .gap(px(layout.page_gap))
             .child(
                 row()
                     .justify_between()
@@ -571,24 +625,44 @@ impl Desktop {
             .child(
                 row()
                     .justify_between()
-                    .gap(px(20.))
-                    .child(div().flex_1().max_w(px(640.)).child(self.presets(cx)))
+                    .gap(px(layout.column_gap))
+                    .child(div().w(px(preset_width)).child(self.presets(cx)))
                     .child(btn("恢复默认值", cx, |s| s.fan = Fans::default())),
             )
             .child(
                 row()
                     .items_start()
-                    .gap(px(if compact { 20. } else { 32. }))
+                    .gap(px(layout.column_gap))
                     .child(channels)
                     .child(chart)
                     .child(params),
-            )
+            );
+        row().justify_center().child(page)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn square_plot_fits_between_panels_and_above_footer() {
+        for (width, height) in [(980., 640.), (1280., 720.), (1440., 900.), (1920., 1080.)] {
+            for rail in [176., 58.] {
+                let w = width - rail - 2. * if width < 1200. { 24. } else { 32. };
+                let h = height - TITLEBAR_HEIGHT;
+                let layout = FanLayout::new(w, h);
+                let columns = layout.chart_width() + 2. * (layout.panel_width + layout.column_gap);
+                let header = 32. + 44. + 2. * layout.page_gap;
+                let chart = 36. + 20. + layout.side + 3. * 18. + 4. * layout.chart_gap;
+                assert!(columns <= w + 0.01);
+                assert!(header + chart + 2. * PAGE_PADDING_Y <= h + 0.01);
+                assert!((192. ..=300.).contains(&layout.panel_width));
+                assert!(layout.side >= 275.);
+            }
+        }
+    }
+
     #[test]
     fn sorted_rows_keep_physical_indices_and_skip_the_unused_header() {
         let headers = mdc_core::board::fan_headers("TX GAMING B860M WIFI").unwrap();
