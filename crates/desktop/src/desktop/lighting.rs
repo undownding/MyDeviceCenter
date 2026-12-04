@@ -31,6 +31,13 @@ impl Default for Effect {
     }
 }
 impl Effect {
+    pub(super) fn hardware_color(self, pos: f32, secs: f32) -> u32 {
+        if self.mode == 5 {
+            0
+        } else {
+            self.lit(pos, secs)
+        }
+    }
     fn lit(self, pos: f32, secs: f32) -> u32 {
         let phase = (secs / (5. - self.speed as f32 * 0.046)).fract();
         let color = match self.mode {
@@ -429,15 +436,44 @@ impl Desktop {
                 cx,
             ));
         }
+        let running = self.data.lighting_session.is_some();
+        if !painting || running {
+            let keyboard = self.page == Page::Keyboard;
+            let mask = if keyboard {
+                8
+            } else {
+                self.lights
+                    .sync
+                    .iter()
+                    .enumerate()
+                    .fold(0u8, |m, (i, on)| m | ((*on as u8) << i))
+            };
+            panel = panel
+                .child(btn(
+                    if running {
+                        "释放 Aura 控制权"
+                    } else {
+                        "应用到设备"
+                    },
+                    cx,
+                    move |s| {
+                        if !s.smoke {
+                            s.data.apply_aura(mask, e)
+                        }
+                    },
+                ))
+                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
+                    if self.data.lighting_note.is_empty() {
+                        "应用将由 Aura SDK 接管灯光。退出时释放控制权。".to_owned()
+                    } else {
+                        self.data.lighting_note.clone()
+                    },
+                ));
+        }
         panel
     }
-
     fn animation(&self, e: Effect, win: &Window) -> f32 {
-        if self.picker.is_none()
-            && !self.settings
-            && (1..5).contains(&e.mode)
-            && win.is_window_active()
-        {
+        if self.picker.is_none() && (1..5).contains(&e.mode) && win.is_window_active() {
             win.request_animation_frame();
         }
         self.started.elapsed().as_secs_f32()
@@ -635,7 +671,7 @@ impl Desktop {
                     .child(div().flex_1())
                     .child(label(
                         format!(
-                            "{}    ·    本地预览，不写入键盘",
+                            "{}    ·    逐键仅预览，整盘需 Aura SDK 支持",
                             self.data.hid("046A:01BC")
                         ),
                         13.,

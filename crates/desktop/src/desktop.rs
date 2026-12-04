@@ -1,4 +1,6 @@
 mod assets;
+mod aura;
+mod config;
 mod fan;
 mod home;
 mod lighting;
@@ -26,13 +28,14 @@ enum Page {
     Sync,
     Effects,
     Keyboard,
+    Settings,
 }
 
 struct Desktop {
     data: Telemetry,
     page: Page,
     collapsed: bool,
-    settings: bool,
+    config: config::Config,
     picker: Option<picker::Picker>,
     palette: [Option<u32>; 8],
     fan: fan::Fans,
@@ -48,11 +51,16 @@ impl Desktop {
     fn new(window: &mut Window, cx: &mut Context<Self>, smoke: bool) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
+        let config = config::Config::load();
+        let mut data = Telemetry::start(cx, smoke);
+        if config.should_prompt(smoke) {
+            data.toggle();
+        }
         Self {
-            data: Telemetry::start(cx, smoke),
+            data,
             page: Page::Home,
             collapsed: false,
-            settings: false,
+            config,
             picker: None,
             palette: picker::load(),
             fan: Default::default(),
@@ -110,7 +118,7 @@ impl Desktop {
                         },
                     )))
                     .child(label(self.data.time.clone(), 12., TEXT))
-                    .child(label("调节仅预览", 12., MUTED))
+                    .child(label(self.data.status(), 12., MUTED))
                     .child(div().w(px(8.))),
             );
         for (id, area) in [
@@ -191,14 +199,19 @@ impl Desktop {
             );
         }
         side.child(div().flex_1()).child(
-            tap("settings", cx, |s| s.settings = true)
+            tap("settings", cx, |s| s.page = Page::Settings)
+                .when(self.page == Page::Settings, |d| {
+                    d.bg(gradient(0x511b24, 0x20191c))
+                        .border_l_4()
+                        .border_color(rgb(RED))
+                })
                 .h(px(64.))
                 .gap(px(14.))
                 .pl(px(19.))
                 .border_t_1()
                 .border_color(rgb(LINE))
                 .child(icon("settings", 19., MUTED))
-                .when(!self.collapsed, |d| d.child("采集设置")),
+                .when(!self.collapsed, |d| d.child("监控与权限")),
         )
     }
 
@@ -210,7 +223,9 @@ impl Desktop {
         let k = ev.keystroke.key.as_str();
         if k == "escape" {
             self.picker = None;
-            self.settings = false;
+            if self.page == Page::Settings {
+                self.page = Page::Home;
+            }
             self.drag = None;
         } else if let Some(p) = &mut self.picker {
             if k == "enter" {
@@ -218,7 +233,7 @@ impl Desktop {
             } else {
                 p.input(k)
             }
-        } else if self.page == Page::Fan && !self.settings {
+        } else if self.page == Page::Fan {
             self.fan.nudge(k)
         }
         cx.notify()
@@ -236,6 +251,7 @@ impl Render for Desktop {
             Page::Sync => self.sync(w, cx),
             Page::Effects => self.effects(w, window, cx),
             Page::Keyboard => self.keyboard(w, h, window, cx),
+            Page::Settings => self.settings_panel(cx),
         };
         let main = div()
             .id(("page", self.page as usize))
@@ -282,12 +298,8 @@ impl Render for Desktop {
                     .child(self.sidebar(cx))
                     .child(main),
             );
-        if self.settings || self.picker.is_some() {
-            let dialog = if self.settings {
-                self.settings_panel(cx)
-            } else {
-                self.color_dialog(cx)
-            };
+        if self.picker.is_some() {
+            let dialog = self.color_dialog(cx);
             root = root.child(
                 div()
                     .absolute()

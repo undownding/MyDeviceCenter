@@ -131,7 +131,7 @@ impl AssetSource for Icons {
     fn list(&self, prefix: &str) -> gpui::Result<Vec<SharedString>> {
         Ok(PATHS
             .iter()
-            .chain([&("board","")])
+            .chain([&("board", "")])
             .filter_map(|(id, _)| id.starts_with(prefix).then_some((*id).into()))
             .collect())
     }

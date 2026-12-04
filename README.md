@@ -20,11 +20,25 @@ GPUI 的 Release 着色器编译需要 Windows SDK 的 `fxc.exe`。自动查找�
 | 页面 | 功能 |
 | --- | --- |
 | 控制面板 | 每秒采集 CPU、内存、磁盘和 NVIDIA 显卡数据。不可用的读数显示为 `—` |
-| 风扇调节 | 七个通道、四种预设、八点曲线和固定占空比预览 |
-| 灯效与 CHERRY | 设备同步、六种灯效、87 键配色、HSV 色环与 RGB / HEX 输入 |
-| 采集设置 | 检查 NVML、PawnIO、HID 和主板传感器状态 |
+| 风扇调节 | 七个通道、四种预设、八点曲线和固定占空比。满足条件后可应用至单个风扇 |
+| 灯效与 CHERRY | 设备同步、六种灯效、HSV 色环与 RGB / HEX 输入。可向 Aura SDK 支持的设备应用灯效，CHERRY 逐键配色仅预览 |
+| 监控与权限 | 单独控制本次主板监控和下次启动授权，查看 NVML、PawnIO、HID 与诊断信息 |
 
-基础监控无需管理员权限。首次启用主板读数前，运行 `.\scripts\fetch-lhm.ps1` 下载并校验固定版本的 LibreHardwareMonitor。此脚本不会安装驱动。启用主板监控时单独请求 UAC。传感器可用性取决于主板、BIOS、驱动与其他硬件监控软件。当前界面调节仅用于预览。
+### 启动时自动请求 UAC
+
+基础监控无需管理员权限。从源码构建时，先运行 `.\scripts\fetch-lhm.ps1` 下载并校验 LibreHardwareMonitor。使用含有该依赖的便携包时，完整解压后即可启动。程序不会自动安装 PawnIO。
+
+在左下角 **监控与权限** 打开 **启动时自动请求管理员权限**。此选项默认关闭，保存在 `%LOCALAPPDATA%\MyDeviceCenter\config.json`。也可以参考 [config.example.json](config.example.json) 手动设置。
+
+```json
+{
+  "board_monitor_on_startup": true
+}
+```
+
+下次启动时，应用为主板采集进程请求一次 UAC。取消后基础监控继续运行，可在首页点 **重新连接**。如果只需本次连接，直接点 **启用主板监控**。自动连接不会应用风扇或灯效设置。详见[权限、硬件调节与验证](docs/hardware-controls.md)。
+
+### 命令行诊断
 
 命令行工具默认只读，适合区分硬件接口问题和显示问题。
 

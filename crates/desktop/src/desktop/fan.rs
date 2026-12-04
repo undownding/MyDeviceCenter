@@ -1,4 +1,5 @@
 use super::*;
+use mdc_core::board::FanCommand;
 const MODES: [(&str, &str); 5] = [
     ("安静", "quiet"),
     ("标准", "normal"),
@@ -41,6 +42,8 @@ pub struct Fans {
     selected: usize,
     node: usize,
     mode: usize,
+    live: Option<(usize, Channel)>,
+    fault: bool,
 }
 impl Default for Fans {
     fn default() -> Self {
@@ -49,11 +52,44 @@ impl Default for Fans {
             selected: 0,
             node: 3,
             mode: 1,
+            live: None,
+            fault: false,
         }
     }
 }
 
 impl Fans {
+    pub fn release(&mut self) {
+        self.live = None;
+    }
+    fn apply(&mut self) {
+        self.live = Some((self.selected, self.channel()));
+        self.fault = false;
+    }
+    fn available(d: &Telemetry, i: usize) -> bool {
+        d.sensors().is_some_and(|s| {
+            s.elevated
+                && s.controls.contains(&(i as u8))
+                && s.cpu_package_c.is_some_and(|t| t > 0. && t < 120.)
+        }) && d.rpm(i).is_some_and(|rpm| rpm > 0.)
+    }
+    pub fn request(&mut self, d: &Telemetry) -> FanCommand {
+        let Some((i, channel)) = self.live else {
+            return FanCommand::Automatic;
+        };
+        if !Self::available(d, i) || d.sensors().is_some_and(|s| s.control_error.is_some()) {
+            self.release();
+            self.fault = true;
+            return FanCommand::Automatic;
+        }
+        let s = d.sensors().unwrap();
+        let previous = s.applied.filter(|v| v[0] == i as u8).map(|v| v[1]);
+        FanCommand::Duty(
+            i as u8,
+            controlled_duty(channel, s.cpu_package_c.unwrap(), previous),
+        )
+    }
+
     fn channel(&self) -> Channel {
         let mut c = self.channels[self.selected];
         if self.mode < 4 {
@@ -139,6 +175,9 @@ fn target(c: Channel, temp: Option<f32>) -> String {
         return format!("{}%", c.duty);
     }
     let Some(t) = temp else { return "—".into() };
+    format!("{:.0}%", interpolate(c, t))
+}
+fn interpolate(c: Channel, t: f32) -> f32 {
     let mut result = c.points[0].1 as f32;
     for pair in c.points.windows(2) {
         let (a, b) = pair[0];
@@ -148,7 +187,31 @@ fn target(c: Channel, temp: Option<f32>) -> String {
         }
         result = b as f32 + (y - b) as f32 * ((t - a as f32) / (x - a) as f32).min(1.);
     }
-    format!("{result:.0}%")
+    result
+}
+fn controlled_duty(c: Channel, t: f32, prev: Option<u8>) -> u8 {
+    if t >= 85. {
+        return 100;
+    }
+    let target = if c.fixed {
+        c.duty
+    } else {
+        interpolate(c, t).round() as u8
+    };
+    let last = prev.unwrap_or(100);
+    let step = |time: u8| {
+        if time == 0 {
+            100
+        } else {
+            (1000u16 / time as u16).min(100) as u8
+        }
+    };
+    target
+        .clamp(
+            last.saturating_sub(step(c.fall)),
+            last.saturating_add(step(c.rise)),
+        )
+        .clamp(if t >= 75. { 75 } else { 40 }, 100)
 }
 
 fn plot(b: Bounds<Pixels>, win: &mut Window, c: Channel, node: usize, temp: Option<f32>) {
@@ -376,7 +439,44 @@ impl Desktop {
                 format!("{:.1} s", c.fall as f32 / 10.),
                 cx,
             ))
-            .child(link(self.data.board_label(), cx, |s| s.settings = true));
+            .child(self.board_controls(cx, false));
+        if Fans::available(&self.data, f.selected) {
+            params = params.child(
+                btn("应用至当前风扇", cx, |s| s.fan.apply())
+                    .bg(rgb(0xb4142b))
+                    .border_color(rgb(RED)),
+            );
+        } else if self.data.board.is_some() {
+            params = params.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(DIM))
+                    .child("此通道缺少有效反馈或控制接口，仅可预览。"),
+            );
+        }
+        if let Some((i, _)) = f.live {
+            let ack = self
+                .data
+                .sensors()
+                .and_then(|s| s.applied)
+                .filter(|v| v[0] == i as u8);
+            params = params
+                .child(label(
+                    ack.map_or_else(
+                        || format!("风扇 {} · 等待反馈", i + 1),
+                        |v| format!("风扇 {} · 已请求 {}% PWM", i + 1, v[1]),
+                    ),
+                    13.,
+                    CYAN,
+                ))
+                .child(btn("恢复主板自动控制", cx, |s| s.fan.release()));
+        } else if f.fault {
+            params = params.child(
+                div()
+                    .text_color(rgb(0xffbf69))
+                    .child("反馈中断，已停止调节。"),
+            );
+        }
         col()
             .gap(px(26.))
             .child(
@@ -385,7 +485,7 @@ impl Desktop {
                     .child(bold("风扇调节", 29.))
                     .child(label(
                         format!(
-                            "固件策略    {}     ·     仅预览，不写入主板",
+                            "固件策略    {}     ·     应用后仅控制一路，最低 40%，85 °C 全速",
                             self.data.profile()
                         ),
                         13.,
@@ -413,6 +513,20 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hot_cpu_overrides_fixed_mode_and_slow_ramps() {
+        let c = Channel {
+            fixed: true,
+            duty: 1,
+            rise: 100,
+            fall: 100,
+            ..Default::default()
+        };
+        assert_eq!(controlled_duty(c, 50., Some(40)), 40);
+        assert_eq!(controlled_duty(c, 76., Some(40)), 75);
+        assert_eq!(controlled_duty(c, 85., Some(40)), 100);
+        assert_eq!(controlled_duty(c, 40., Some(90)), 80);
+    }
     #[test]
     fn edits_are_monotone_and_local() {
         let mut f = Fans::default();

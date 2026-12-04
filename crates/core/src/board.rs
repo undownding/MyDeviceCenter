@@ -1,4 +1,4 @@
-//! Read-only board diagnostics. The caller decides whether to run elevated.
+//! Board diagnostics and bounded, session-only control via the verified LHM package.
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Write};
@@ -14,12 +14,17 @@ pub struct Report {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all(deserialize = "PascalCase"))]
 pub struct FanPolicy {
+    // WMI uses PascalCase. The worker and CLI serialize snake_case JSON.
+    #[serde(alias = "ErrorCode")]
     pub error_code: u32,
+    #[serde(alias = "LowLimit")]
     pub low_limit: Option<u32>,
+    #[serde(alias = "Mode")]
     pub mode: Option<String>,
+    #[serde(alias = "Profile")]
     pub profile: Option<String>,
+    #[serde(alias = "Source")]
     pub source: Option<String>,
 }
 
@@ -29,6 +34,12 @@ pub struct Sensors {
     pub cpu_package_c: Option<f32>,
     pub motherboard: String,
     pub channels: Vec<Channel>,
+    #[serde(default)]
+    pub controls: Vec<u8>,
+    #[serde(default)]
+    pub applied: Option<[u8; 2]>,
+    #[serde(default)]
+    pub control_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -106,11 +117,38 @@ fn sensors() -> Result<Sensors, String> {
     serde_json::from_slice(&output.stdout).map_err(|e| format!("Invalid sensor response: {e}"))
 }
 
+/// Only one channel may be controlled in a session at a time. The helper never
+/// receives an executable, a script, a path or an arbitrary hardware register.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum FanCommand {
+    #[default]
+    Automatic,
+    Duty(u8, u8),
+}
+impl FanCommand {
+    pub fn decode(bytes: [u8; 2]) -> io::Result<Self> {
+        match bytes {
+            [255, 0] => Ok(Self::Automatic),
+            [i @ 0..=6, p @ 40..=100] => Ok(Self::Duty(i, p)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid fan request",
+            )),
+        }
+    }
+    pub fn encode(self) -> [u8; 2] {
+        match self {
+            Self::Automatic => [255, 0],
+            Self::Duty(i, p) => [i, p],
+        }
+    }
+}
+
 /// Keep one LHM session open. Dropping the input pipe also stops the collector
 /// if its parent process exits unexpectedly.
 pub fn watch(
     package: &std::path::Path,
-    mut publish: impl FnMut(&Report) -> bool,
+    mut publish: impl FnMut(&Report) -> Option<FanCommand>,
 ) -> io::Result<()> {
     let mut report = Report {
         fan_type: 0,
@@ -133,11 +171,12 @@ pub fn watch(
             report.fan_policy = fan_policy(0).map_err(|e| e.to_string());
             last_policy = std::time::Instant::now();
         }
-        if !publish(&report) {
+        let Some(request) = publish(&report) else {
             break;
-        }
+        };
+        let [i, p] = FanCommand::decode(request.encode())?.encode();
         std::thread::sleep(std::time::Duration::from_secs(1));
-        writeln!(input, "next")?;
+        writeln!(input, "{i},{p}")?;
     }
     drop(input);
     let output = child.wait_with_output()?;
@@ -151,6 +190,42 @@ pub fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_cannot_address_unknown_channels_or_unsafe_duty() {
+        assert!(FanCommand::decode([7, 100]).is_err());
+        assert!(FanCommand::decode([0, 39]).is_err());
+        assert!(FanCommand::decode([0, 101]).is_err());
+        for cmd in [
+            FanCommand::Automatic,
+            FanCommand::Duty(6, 40),
+            FanCommand::Duty(0, 100),
+        ] {
+            assert_eq!(FanCommand::decode(cmd.encode()).unwrap(), cmd);
+        }
+    }
+
+    #[test]
+    fn worker_report_preserves_wmi_fields_across_the_pipe() {
+        let report = Report {
+            fan_type: 0,
+            fan_policy: serde_json::from_str::<FanPolicy>(
+                r#"{"ErrorCode":0,"LowLimit":200,"Mode":"PWM","Profile":"STANDARD","Source":"CPU"}"#,
+            ).map_err(|e| e.to_string()),
+            sensors: Ok(Sensors { elevated:true, cpu_package_c:Some(51.), motherboard:"ASUS".into(), channels:vec![],controls:vec![],applied:None,control_error:None }),
+        };
+        let mut bytes = serde_json::to_vec(&report).unwrap();
+        bytes.push(b'\n');
+        let decoded: Report = serde_json::from_slice(&bytes).unwrap();
+        let policy = decoded.fan_policy.unwrap();
+        assert_eq!(policy.error_code, 0);
+        assert_eq!(policy.low_limit, Some(200));
+        assert_eq!(policy.mode.as_deref(), Some("PWM"));
+        assert_eq!(policy.profile.as_deref(), Some("STANDARD"));
+        assert_eq!(policy.source.as_deref(), Some("CPU"));
+        assert_eq!(decoded.sensors.unwrap().cpu_package_c, Some(51.));
+        assert!(serde_json::from_str::<FanPolicy>("{}").is_err());
+    }
 
     #[test]
     fn firmware_fields_allow_a_missing_temperature_source() {

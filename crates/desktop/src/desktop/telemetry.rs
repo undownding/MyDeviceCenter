@@ -14,8 +14,13 @@ enum Event {
     Sample(Box<Snapshot>),
     Probe(Box<probe::Report>),
     Error(String),
-    Board(Box<board::Report>),
+    Board(
+        Box<board::Report>,
+        std::sync::mpsc::SyncSender<board::FanCommand>,
+    ),
     Stopped(String),
+    AuraLive(u8),
+    AuraStopped(String),
     Timeout,
 }
 
@@ -26,6 +31,8 @@ pub struct Telemetry {
     pub error: Option<String>,
     pub time: String,
     pub note: String,
+    pub lighting_note: String,
+    pub lighting_session: Option<Arc<AtomicBool>>,
     active: Arc<AtomicBool>,
     pending: bool,
     tx: Sender<Event>,
@@ -33,6 +40,9 @@ pub struct Telemetry {
 
 impl Drop for Telemetry {
     fn drop(&mut self) {
+        if let Some(a) = &self.lighting_session {
+            a.store(false, Ordering::Release)
+        }
         self.active.store(false, Ordering::Release)
     }
 }
@@ -97,12 +107,41 @@ impl Telemetry {
                             }
                             Event::Probe(p) => d.probe = Some(p),
                             Event::Error(err) => d.error = Some(err),
-                            Event::Board(b) => d.board = Some(b),
+                            Event::Board(b, reply) => {
+                                if d.active.load(Ordering::Acquire) {
+                                    d.board = Some(b);
+                                    let _ = reply.send(ui.fan.request(d));
+                                }
+                            }
                             Event::Stopped(note) => {
+                                let expected = !d.active.load(Ordering::Acquire);
+                                ui.fan.release();
                                 d.pending = false;
                                 d.active.store(false, Ordering::Release);
-                                d.note = note;
+                                d.note = if expected {
+                                    String::new()
+                                } else if !note.is_empty() {
+                                    note
+                                } else {
+                                    d.board
+                                        .as_ref()
+                                        .and_then(|b| b.sensors.as_ref().err())
+                                        .cloned()
+                                        .unwrap_or_else(|| "主板采集进程已退出".into())
+                                };
                                 d.board = None;
+                            }
+                            Event::AuraLive(mask) => {
+                                let names = ["主板", "内存", "灯带", "CHERRY"]
+                                    .into_iter()
+                                    .enumerate()
+                                    .filter_map(|(i, name)| (mask & (1 << i) != 0).then_some(name))
+                                    .collect::<Vec<_>>();
+                                d.lighting_note = format!("SDK 已应用至 {}", names.join("、"));
+                            }
+                            Event::AuraStopped(note) => {
+                                d.lighting_session = None;
+                                d.lighting_note = note;
                             }
                             Event::Timeout => {
                                 eprintln!("Desktop smoke test timed out");
@@ -130,11 +169,44 @@ impl Telemetry {
             error: None,
             time: "--:--:--".into(),
             note: String::new(),
+            lighting_note: String::new(),
+            lighting_session: None,
             active: Default::default(),
             pending: false,
             tx,
         }
     }
+    pub fn apply_aura(&mut self, mask: u8, effect: lighting::Effect) {
+        if let Some(active) = &self.lighting_session {
+            active.store(false, Ordering::Release);
+            self.lighting_note = "正在释放灯效控制权".into();
+            return;
+        }
+        if mask == 0 {
+            self.lighting_note = "请先选择同步设备".into();
+            return;
+        }
+        let active = Arc::new(AtomicBool::new(true));
+        self.lighting_session = Some(active.clone());
+        self.lighting_note = "正在连接 Aura SDK".into();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let notify = tx.clone();
+            let result = aura::run(mask, effect, &active, move |bits| {
+                let _ = notify.send_blocking(Event::AuraLive(bits));
+            });
+            let note = match result {
+                Ok(()) => "已释放灯效控制权".into(),
+                Err(_) if !active.load(Ordering::Acquire) => "已停止灯效".into(),
+                Err(e) if e.to_string().contains("No selected device") => {
+                    "Aura SDK 未提供所选设备，请检查 LightingService 和设备兼容性。".into()
+                }
+                Err(e) => format!("灯效未能应用。请检查 Aura SDK 和 LightingService。{e}"),
+            };
+            let _ = tx.send_blocking(Event::AuraStopped(note));
+        });
+    }
+
     pub fn sensors(&self) -> Option<&board::Sensors> {
         self.board.as_ref()?.sensors.as_ref().ok()
     }
@@ -173,22 +245,38 @@ impl Telemetry {
             .find(|c| c.unit == "RPM" && c.id.ends_with(&suffix))
             .map(|c| c.value)
     }
-    pub fn board_label(&self) -> &'static str {
-        if !self.pending {
-            "启用主板监控"
-        } else if !self.active.load(Ordering::Acquire) {
-            "正在停止"
-        } else if self.board.is_none() {
-            "正在请求主板读数"
-        } else if self.sensors().is_some_and(|s| !s.channels.is_empty()) {
-            "主板监控已开启"
-        } else {
-            "主板通道暂不可用"
+    pub fn status(&self) -> &'static str {
+        match (
+            self.pending,
+            self.active.load(Ordering::Acquire),
+            &self.board,
+        ) {
+            (false, _, _) if self.note.is_empty() => "基础监控",
+            (false, _, _) => "主板未连接",
+            (true, false, _) => "正在停止",
+            (true, true, None) => "正在连接主板",
+            (_, _, Some(_)) if self.sensors().is_some_and(|s| !s.channels.is_empty()) => {
+                "主板监控中"
+            }
+            _ => "部分读数不可用",
         }
     }
-    fn toggle(&mut self) {
+    fn failure_hint(&self) -> &'static str {
+        if self.note.contains("管理员权限") {
+            "未授权，基础监控正常"
+        } else if self.note.contains("依赖") {
+            "缺少主板监控组件"
+        } else if !self.note.is_empty() {
+            "主板连接中断"
+        } else {
+            self.status()
+        }
+    }
+    pub fn toggle(&mut self) {
         if self.pending {
-            self.active.store(false, Ordering::Release);
+            if self.board.is_some() {
+                self.active.store(false, Ordering::Release);
+            }
             return;
         }
         if worker::resource("target/LibreHardwareMonitor-0.9.6.zip").is_none() {
@@ -202,7 +290,9 @@ impl Telemetry {
         let active = self.active.clone();
         thread::spawn(move || {
             let result = worker::connect(&active, |r| {
-                tx.send_blocking(Event::Board(Box::new(r))).is_ok()
+                let (reply, rx) = std::sync::mpsc::sync_channel(1);
+                tx.send_blocking(Event::Board(Box::new(r), reply)).ok()?;
+                rx.recv_timeout(Duration::from_secs(2)).ok()
             });
             let _ = tx.send_blocking(Event::Stopped(
                 result.err().map(|e| e.to_string()).unwrap_or_default(),
@@ -240,19 +330,74 @@ impl Desktop {
             ("Aura HID", Some(d.hid("0B05:19AF").into())),
             ("CHERRY HID", Some(d.hid("046A:01BC").into())),
         ];
-        let mut panel=col().w(px(530.)).bg(rgb(PANEL)).p(px(26.)).gap(px(13.)).border_1().border_color(rgb(0x55555c))
-            .child(row().justify_between().child(bold("采集设置",22.)).child(tap("dismiss",cx,|s|s.settings=false).child(icon("close",20.,TEXT))))
-            .child(div().text_color(rgb(MUTED)).child("系统与显卡每秒刷新。启用主板监控时，Windows 会请求管理员权限，仅读取传感器和风扇策略。"));
-        for (name, value) in rows {
-            panel = panel.child(
+
+        let mut panel = col()
+            .gap(px(22.))
+            .child(
                 row()
                     .justify_between()
-                    .gap(px(12.))
-                    .child(label(name, 14., MUTED))
-                    .child(div().truncate().child(value.unwrap_or("—".into()))),
+                    .child(bold("监控与权限", 29.))
+                    .child(link("返回控制面板", cx, |s| s.page = Page::Home)),
+            )
+            .child(heading("主板监控"))
+            .child(
+                row()
+                    .justify_between()
+                    .gap(px(18.))
+                    .p(px(22.))
+                    .bg(rgb(PANEL))
+                    .child(col().gap(px(7.)).child(bold("本次运行", 16.)).child(label(
+                        "授权后读取 CPU 温度、风扇转速和电压。停止后保留基础监控。",
+                        13.,
+                        MUTED,
+                    )))
+                    .child(self.board_controls(cx, false)),
+            )
+            .child(
+                row()
+                    .justify_between()
+                    .gap(px(18.))
+                    .p(px(22.))
+                    .bg(rgb(PANEL))
+                    .child(
+                        col()
+                            .gap(px(7.))
+                            .child(bold("启动时自动请求管理员权限", 16.))
+                            .child(label(
+                                "下次启动时请求 UAC 并连接主板。取消后仍可使用基础监控。",
+                                13.,
+                                MUTED,
+                            )),
+                    )
+                    .child(
+                        tap("auto-uac", cx, |s| s.config.toggle())
+                            .gap(px(12.))
+                            .p(px(7.))
+                            .child(label(
+                                if self.config.auto {
+                                    "已开启"
+                                } else {
+                                    "已关闭"
+                                },
+                                14.,
+                                TEXT,
+                            ))
+                            .child(
+                                row()
+                                    .w(px(46.))
+                                    .h(px(24.))
+                                    .px(px(3.))
+                                    .rounded_full()
+                                    .bg(rgb(if self.config.auto { 0x008786 } else { 0x505057 }))
+                                    .when(self.config.auto, |d| d.justify_end())
+                                    .child(div().size(px(18.)).rounded_full().bg(rgb(TEXT))),
+                            ),
+                    ),
             );
+        if let Some(warn) = &self.config.warning {
+            panel = panel.child(div().text_color(rgb(0xffb55c)).child(warn.clone()));
         }
-        let note = d
+        if let Some(note) = d
             .error
             .as_deref()
             .or_else(|| d.board.as_ref()?.sensors.as_ref().err().map(String::as_str))
@@ -264,32 +409,61 @@ impl Desktop {
                     .err()
                     .map(String::as_str)
             })
-            .unwrap_or(&d.note);
-        panel
-            .child(
-                div()
-                    .max_h(px(64.))
-                    .overflow_hidden()
-                    .text_color(rgb(0xff8996))
-                    .child(note.to_owned()),
-            )
-            .child(
+            .or_else(|| (!d.note.is_empty()).then_some(d.note.as_str()))
+        {
+            panel = panel.child(
+                col()
+                    .p(px(16.))
+                    .gap(px(7.))
+                    .bg(rgb(0x32251e))
+                    .child(bold("诊断信息", 14.))
+                    .child(div().text_color(rgb(0xffc48a)).child(note.to_owned())),
+            );
+        }
+        let mut diagnostics = col().bg(rgb(PANEL)).px(px(22.));
+        for (name, value) in rows {
+            diagnostics = diagnostics.child(
                 row()
+                    .min_h(px(45.))
+                    .border_b_1()
+                    .border_color(rgb(LINE))
                     .justify_between()
-                    .child(label(d.board_label(), 13., MUTED))
-                    .child(btn(
-                        if d.pending {
-                            "停止主板监控"
-                        } else {
-                            "启用主板监控"
-                        },
-                        cx,
-                        |s| {
-                            if !s.smoke {
-                                s.data.toggle()
-                            }
-                        },
-                    )),
-            )
+                    .gap(px(18.))
+                    .child(label(name, 14., MUTED))
+                    .child(div().child(value.unwrap_or("—".into()))),
+            );
+        }
+        panel.child(heading("硬件与服务")).child(diagnostics)
+    }
+
+    pub fn board_controls(&self, cx: &mut Context<Self>, wide: bool) -> Div {
+        let d = &self.data;
+        let busy = d.pending && (!d.active.load(Ordering::Acquire) || d.board.is_none());
+        let action = if d.pending {
+            "停止监控"
+        } else if d.note.is_empty() {
+            "启用主板监控"
+        } else {
+            "重新连接"
+        };
+        let mut controls = row().gap(px(14.));
+        if wide || busy {
+            controls = controls.child(link(d.failure_hint(), cx, |s| s.page = Page::Settings));
+        }
+        if !busy {
+            controls = controls.child(
+                btn(action, cx, |s| {
+                    if !s.smoke {
+                        s.data.toggle()
+                    }
+                })
+                .when(!d.pending, |d| {
+                    d.bg(rgb(0xb4142b))
+                        .border_color(rgb(RED))
+                        .hover(|d| d.bg(rgb(0xd12239)))
+                }),
+            );
+        }
+        controls
     }
 }

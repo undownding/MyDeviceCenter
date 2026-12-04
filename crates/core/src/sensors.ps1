@@ -48,6 +48,9 @@ try {
             cpu_package_c = $null
             motherboard = ''
             channels = @()
+            controls = @()
+            applied = $null
+            control_error = $null
         }
         foreach ($hardware in $computer.Hardware) {
             $hardware.Update()
@@ -63,6 +66,13 @@ try {
             foreach ($chip in $hardware.SubHardware) {
                 $chip.Update()
                 foreach ($s in $chip.Sensors) {
+                    if ($hardware.Name -match '(^| )TX GAMING B860M WIFI$' -and
+                        $chip.Name -eq 'Nuvoton NCT6701D' -and $s.SensorType -eq 'Control' -and
+                        $null -ne $s.Control -and $s.Identifier.ToString() -match '^/lpc/nct6701d/0/control/([0-6])$') {
+                        $idx = [int]$Matches[1]
+                        $controls[$idx] = $s.Control
+                        $report.controls += $idx
+                    }
                     $unit = $units[$s.SensorType.ToString()]
                     if (!$unit -or $null -eq $s.Value) { continue }
                     $report.channels += [ordered]@{
@@ -85,6 +95,10 @@ try {
         $vcore = $sample.channels | Where-Object { $_.chip -eq 'Nuvoton NCT6701D' -and $_.name -eq 'Vcore' }
         return $null -ne $vcore -and [Math]::Abs($vcore.value - 2.04) -lt 0.001
     }
+    $controls = @{}
+    $owned = $null
+    $request = '255,0'
+    $reader = [IO.StreamReader]::new([Console]::OpenStandardInput())
     try {
         $computer.Open()
         do {
@@ -97,10 +111,39 @@ try {
                     $sample.channels = @($sample.channels | Where-Object { $_.chip -ne 'Nuvoton NCT6701D' })
                 }
             }
-            [Console]::WriteLine((ConvertTo-Json -InputObject $sample -Depth 4 -Compress))
-        } while ($env:MDC_SENSOR_ARCHIVE -and [Console]::ReadLine() -eq 'next')
+            if ($null -ne $owned -and !$request.StartsWith("$owned,")) {
+                $controls[$owned].SetDefault()
+                $owned = $null
+            }
+            if ($request -match '^([0-6]),([0-9]{2,3})$') {
+                $index = [int]$Matches[1]
+                $duty = [int]$Matches[2]
+                $rpm = @($sample.channels | Where-Object { $_.id -eq "/lpc/nct6701d/0/fan/$index" -and $_.value -gt 0 })
+                $temp = $sample.cpu_package_c
+                $control = $controls[$index]
+                if (!$sample.elevated -or $sample.controls -notcontains $index -or $rpm.Count -ne 1 -or
+                    $null -eq $temp -or !($temp -gt 0 -and $temp -lt 120) -or
+                    $duty -lt 40 -or $duty -gt 100 -or $control.MaxSoftwareValue -lt 100) {
+                    if ($null -ne $owned) { $controls[$owned].SetDefault(); $owned = $null }
+                    $sample.control_error = 'Fan feedback or control unavailable'
+                } else {
+                    $duty = [Math]::Max([double]$duty, [double]$control.MinSoftwareValue)
+                    if ($temp -ge 85) { $duty = 100 } elseif ($temp -ge 75) { $duty = [Math]::Max(75.0, $duty) }
+                    $owned = $index
+                    $control.SetSoftware([single]$duty)
+                    $sample.applied = @($index, [int]$duty)
+                }
+            }
+            [Console]::WriteLine((ConvertTo-Json -InputObject $sample -Depth 5 -Compress))
+            if (!$env:MDC_SENSOR_ARCHIVE) { break }
+            # Stop driving the channel if the host stops sending its heartbeat.
+            $next = $reader.ReadLineAsync()
+            if (!$next.Wait(6000)) { break }
+            $request = $next.Result
+        } while ($request -and $request -match '^(255,0|[0-6],[0-9]{2,3})$')
     } finally {
-        $computer.Close()
+        try { if ($null -ne $owned) { $controls[$owned].SetDefault() } }
+        finally { $computer.Close() }
     }
 } catch {
     [Console]::Error.WriteLine($_.Exception.GetBaseException().Message)

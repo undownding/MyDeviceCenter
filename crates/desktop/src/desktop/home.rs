@@ -274,7 +274,7 @@ impl Desktop {
             row()
                 .justify_between()
                 .child(bold("控制面板", 29.))
-                .child(link(d.board_label(), cx, |s| s.settings = true)),
+                .child(self.board_controls(cx, true)),
         );
         if w < 850. {
             page = page
