@@ -1,14 +1,14 @@
 # TX GAMING B860M WIFI 的风扇接口映射
 
-主板固件列出六路测速和五路独立控制。LibreHardwareMonitor（LHM）按 Nuvoton NCT6701D 芯片顺序暴露七个槽位。两个列表的顺序不同。例如，Fan Xpert 的第一项是 CPU Fan，LHM 的第一项却是 CHA_FAN1。应用按两边共有的 Super I/O 寄存器组编号（`SIOBank`）匹配接口，保留 LHM 原始索引收发指令。
+主板固件列出六路测速和五路独立控制。LibreHardwareMonitor（LHM）按 Nuvoton NCT6701D 芯片顺序暴露七个槽位。两个列表的顺序不同。例如，Fan Xpert 的第一项是 CPU Fan，LHM 的第一项却是 Chassis Fan 1。应用按两边共有的 Super I/O 寄存器组编号（`SIOBank`）匹配接口，保留 LHM 原始索引收发指令。
 
-| 原显示 | LHM 索引 | SIOBank（十六进制） | 固件 FanName | 测速 Sensor_Id | 控制 Index | 桌面显示 |
+| 原显示 | LHM 索引 | SIOBank（十六进制） | 界面与 CLI 显示的 FanName | 测速 Sensor_Id | 控制 Index | 接针代号 |
 | --- | ---: | ---: | --- | ---: | ---: | --- |
 | Fan #1 | 0 | 01 | Chassis Fan 1 | 2 | 1 | CHA_FAN1 |
 | Fan #2 | 1 | 02 | CPU Fan | 0 | 0 | CPU_FAN |
 | Fan #3 | 2 | 03 | Chassis Fan 2 | 3 | 2 | CHA_FAN2 |
 | Fan #4 | 3 | 08 | Chassis Fan 3 | 4 | 3 | CHA_FAN3 |
-| Fan #5 | 4 | 09 | 无记录 | — | — | 隐藏 |
+| Fan #5 | 4 | 09 | 桌面隐藏，CLI 保留原名 | — | — | — |
 | Fan #6 | 5 | 0A | CPU Optional Fan | 1 | — | CPU_OPT，只读 |
 | Fan #7 | 6 | 0B | AIO Pump | 5 | 4 | AIO_PUMP |
 
@@ -24,9 +24,16 @@
 | `GetFanCount`（`0x14650`） | 用管理器偏移 `0x1C` 和 `0x20` 的指针差除以 4，得到条目数。 |
 | `GetFanName`（`0x14710`） | 转入 `0x1A890`，按传入索引取条目，复制条目偏移 `0x08` 的字符串。 |
 | `GetFanNameID`（`0x146B0`） | 返回同一条目偏移 `0xB4` 的整数。名称 ID 和数组下标是两个字段。 |
+| `FanProtocol_V1::GetFanName` | RVA `0x157D3` 引用字段名 `FanName`，`0x157F2` 调用字段读取逻辑。相邻的 `GetFanNameID` 路径在 `0x155A7` 引用另一个字段名 `FanNameId`。 |
 | 反射和排序相关字符串 | 可见 `FanInfo.data`、`asus.fan.Fan_Info`、`SWVersion`、`Fan.proto` 至 `Fan6.proto`、`CollectFANIndexInfo` 和 `resort by FanCtrlID`。这些线索指向版本化的 Protobuf 表和经过整理的控制项列表。 |
 
-卸载奥创后，本机只留下了五项校准记录，缺少 `FanInfo.data`。校准文件可以交叉核对名称，但没有完整的测速表。上述反汇编说明了名称的读取方式，无法单独确定这块板的接线。具体映射取自以下固件数据。
+### 正式名称与接针代号
+
+固件的 `FanName` 是可直接显示的名称，`FanNameId` 是数字。例如本板的第一路机箱风扇名称为 `Chassis Fan 1`，名称 ID 为 3，接针代号为 `CHA_FAN1`。界面与命令行采用固件字符串，保留原有空格和大小写。接针代号用于查线。
+
+- 同版 `fanInterface.dll` 分别引用 `GetFanNameID` 和 `GetFanName`。在 RVA `0x31D69` 至 `0x31DCB` 的名称比较中，`CPU OPT`、`CPU_OPT` 和 `CPU Optional Fan` 是不同的候选字符串。仅靠 DLL 内出现的别名无法确定哪一个属于本板。
+- Fan Xpert 插件 2.0.14 的 `index.js` 在解析风扇列表和曲线数据时分别传递 `id` 和 `name`。本机 `FanCalibrationData.xml` 的五条 `name` 与本板固件中的五条控制名称一致。只有测速记录的 `CPU Optional Fan` 取自 `FanRPMSensors`。
+- 本机卸载奥创后缺少 `FanInfo.data`。以上为静态分析与留存数据交叉核对，未启动奥创验证各语言界面的最终文案，也未发现可由这些字段推断风扇品牌或型号的依据。
 
 ## 从官方固件复核
 

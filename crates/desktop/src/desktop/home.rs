@@ -446,7 +446,12 @@ impl Desktop {
                     .items_start()
                     .gap(px(gap))
                     .child(group_at(2, "使用率", usage, layout.lower_height))
-                    .child(group_at(3, "风扇", fan, layout.lower_height))
+                    .child(
+                        group_at(3, "风扇", fan, layout.lower_height)
+                            .when(d.fan_headers().is_some(), |g| {
+                                g.min_w(px(if compact { 180. } else { 196. }))
+                            }),
+                    )
                     .child(group_at(4, "电压", volts, layout.lower_height)),
             );
         let external = col()
@@ -580,7 +585,7 @@ mod tests {
             "elevated": true, "motherboard": "ASUS TX GAMING B860M WIFI",
             "channels": [
                 {"chip":"Nuvoton NCT6701D","id":"/lpc/nct6701d/0/fan/4","name":"Fan #5","unit":"RPM","value":0},
-                {"chip":"Nuvoton NCT6701D","id":"/lpc/nct6701d/0/fan/1","name":"Fan #2","unit":"RPM","value":941.42},
+                {"chip":"Nuvoton NCT6701D","id":"/lpc/nct6701d/0/fan/1","name":"CPU_FAN","unit":"RPM","value":941.42},
                 {"chip":"Nuvoton NCT6701D","id":"/lpc/nct6701d/0/fan/0","name":"Fan #1","unit":"RPM","value":753.35},
                 {"chip":"Nuvoton NCT6701D","id":"/lpc/nct6701d/0/fan/5","name":"Fan #6","unit":"RPM","value":0}
             ],
@@ -601,9 +606,9 @@ mod tests {
                 .map(|m| (m.0.as_str(), m.1.as_str()))
                 .collect::<Vec<_>>(),
             [
-                ("CPU_FAN", "941 RPM"),
-                ("CHA_FAN1", "753 RPM"),
-                ("CPU_OPT", "0 RPM")
+                ("CPU Fan", "941 RPM"),
+                ("Chassis Fan 1", "753 RPM"),
+                ("CPU Optional Fan", "0 RPM")
             ]
         );
         assert_eq!(sensors.controls, [0, 1]);

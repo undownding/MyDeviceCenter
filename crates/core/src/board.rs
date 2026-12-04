@@ -51,18 +51,19 @@ pub struct Channel {
     pub value: f32,
 }
 
-// Indexed by LHM's NCT6701D channel, not by Fan Xpert's display order.
+// Firmware FanName strings in LHM's NCT6701D channel order. FanNameId
+// and the short labels printed on the board are separate identifiers.
 // The firmware has six tachometers and only five independent controls.
 // See docs/asus-fan-mapping.md for the SIO bank correspondence.
 pub type FanHeaders = [Option<&'static str>; 7];
 const TX_HEADERS: FanHeaders = [
-    Some("CHA_FAN1"),
-    Some("CPU_FAN"),
-    Some("CHA_FAN2"),
-    Some("CHA_FAN3"),
+    Some("Chassis Fan 1"),
+    Some("CPU Fan"),
+    Some("Chassis Fan 2"),
+    Some("Chassis Fan 3"),
     None,
-    Some("CPU_OPT"),
-    Some("AIO_PUMP"),
+    Some("CPU Optional Fan"),
+    Some("AIO Pump"),
 ];
 const TX_CONTROLS: [u8; 5] = [0, 1, 2, 3, 6];
 
@@ -295,7 +296,13 @@ mod tests {
         sample.apply_fan_profile();
         assert_eq!(sample.controls, [0, 2, 3, 6]);
         let expected = [
-            "CHA_FAN1", "CPU_FAN", "CHA_FAN2", "CHA_FAN3", "Fan #5", "CPU_OPT", "AIO_PUMP",
+            "Chassis Fan 1",
+            "CPU Fan",
+            "Chassis Fan 2",
+            "Chassis Fan 3",
+            "Fan #5",
+            "CPU Optional Fan",
+            "AIO Pump",
         ];
         for (i, name) in expected.iter().enumerate() {
             let c = sample.fan(i).unwrap();

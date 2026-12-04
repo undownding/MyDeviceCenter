@@ -308,7 +308,7 @@ impl Desktop {
         let mut channels = col()
             .gap(px(4.))
             .flex_none()
-            .w(px(if compact { 164. } else { 188. }))
+            .w(px(if compact { 192. } else { 216. }))
             .child(
                 row()
                     .h(px(36.))
@@ -425,7 +425,7 @@ impl Desktop {
                     )),
             );
         let mut params = col()
-            .w(px(if compact { 164. } else { 200. }))
+            .w(px(if compact { 200. } else { 220. }))
             .flex_none()
             .gap(px(if compact { 10. } else { 14. }))
             .child(row().h(px(36.)).child(heading("转速反馈")))
@@ -434,11 +434,13 @@ impl Desktop {
                     .justify_between()
                     .child(
                         label(self.data.fan_label(f.selected), 13., MUTED)
+                            .flex_1()
                             .min_w_0()
                             .truncate(),
                     )
                     .child(
                         row()
+                            .flex_none()
                             .gap(px(4.))
                             .child(bold(
                                 self.data
