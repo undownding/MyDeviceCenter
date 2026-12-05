@@ -38,10 +38,10 @@ try {
     }
 
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-    $units = @{ Temperature = 'C'; Fan = 'RPM'; Voltage = 'V'; Clock = 'MHz'; Load = '%' }
     $computer = [LibreHardwareMonitor.Hardware.Computer]::new()
     $computer.IsCpuEnabled = $true
     $computer.IsMotherboardEnabled = $true
+    $units = @{ Temperature = 'C'; Fan = 'RPM'; Voltage = 'V'; Clock = 'MHz'; Load = '%' }
     function Add-Channel($report, $chip, $sensor, $name = $sensor.Name) {
         $unit = $units[$sensor.SensorType.ToString()]
         $value = $sensor.Value
@@ -54,7 +54,17 @@ try {
             value = $value
         }
     }
+    # The parent always overwrites this variable with its compiled-in catalog.
+    $profiles = ConvertFrom-Json -InputObject $env:MDC_FAN_PROFILES
+    function Get-FanProfile([string]$model) {
+        foreach ($p in $profiles) {
+            foreach ($alias in $p.models) {
+                if ([string]::Equals($model.Trim(), $alias, [StringComparison]::OrdinalIgnoreCase)) { return $p }
+            }
+        }
+    }
     function Read-Sample {
+        $controls.Clear()
         $report = [ordered]@{
             elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
             cpu_package_c = $null
@@ -99,17 +109,19 @@ try {
             }
             if ($hardware.HardwareType -ne 'Motherboard') { continue }
             $report.motherboard = $hardware.Name
+            $profile = Get-FanProfile $hardware.Name
             foreach ($chip in $hardware.SubHardware) {
                 $chip.Update()
                 foreach ($s in $chip.Sensors) {
-                    # Only the five independent control banks in the TX firmware.
-                    # No header is listed for channel 4. Channel 5 (CPU_OPT) is RPM-only.
-                    if ($hardware.Name -match '^(ASUS )?TX GAMING B860M WIFI$' -and
-                        $chip.Name -eq 'Nuvoton NCT6701D' -and $s.SensorType -eq 'Control' -and
-                        $null -ne $s.Control -and $s.Identifier.ToString() -match '^/lpc/nct6701d/0/control/([0-3]|6)$') {
-                        $idx = [int]$Matches[1]
-                        $controls[$idx] = $s.Control
-                        $report.controls += $idx
+                    if ($null -ne $profile -and $chip.Name -ceq $profile.chip -and
+                        $s.SensorType -eq 'Control' -and $null -ne $s.Control) {
+                        foreach ($slot in $profile.controls) {
+                            $idx = [int]$slot
+                            if ($profile.headers[$idx] -and $s.Identifier.ToString() -ceq "$($profile.device)/control/$idx") {
+                                $controls[$idx] = $s.Control
+                                $report.controls += $idx
+                            }
+                        }
                     }
                     if ($s.SensorType -in 'Temperature','Fan','Voltage','Clock') {
                         Add-Channel $report $chip $s
@@ -120,12 +132,12 @@ try {
         return $report
     }
     function Test-InvalidBoardSample($sample) {
-        # On this NCT6701D a failed read returns the full-scale 0xff Vcore
-        # (255 * 8 mV) together with zero on every tachometer.
-        $fans = @($sample.channels | Where-Object { $_.chip -eq 'Nuvoton NCT6701D' -and $_.unit -eq 'RPM' })
-        if ($fans.Count -ne 7 -or ($fans | Where-Object { $_.value -ne 0 })) { return $false }
-        $vcore = $sample.channels | Where-Object { $_.chip -eq 'Nuvoton NCT6701D' -and $_.name -eq 'Vcore' }
-        return $null -ne $vcore -and [Math]::Abs($vcore.value - 2.04) -lt 0.001
+        $p = Get-FanProfile $sample.motherboard
+        if ($null -eq $p.failed_vcore) { return $false }
+        $fans = @($sample.channels | Where-Object { $_.chip -ceq $p.chip -and $_.unit -eq 'RPM' })
+        if ($fans.Count -ne $p.headers.Count -or ($fans | Where-Object { $_.value -ne 0 })) { return $false }
+        $vcore = $sample.channels | Where-Object { $_.chip -ceq $p.chip -and $_.name -eq 'Vcore' }
+        return $null -ne $vcore -and [Math]::Abs($vcore.value - $p.failed_vcore) -lt 0.001
     }
     $controls = @{}
     $owned = $null
@@ -138,32 +150,41 @@ try {
         do {
             $sample = Read-Sample
             if (Test-InvalidBoardSample $sample) {
+                if ($null -ne $owned) { $owned.SetDefault(); $owned = $null }
                 $computer.IsMotherboardEnabled = $false
                 $computer.IsMotherboardEnabled = $true
                 $sample = Read-Sample
                 if (Test-InvalidBoardSample $sample) {
-                    $sample.channels = @($sample.channels | Where-Object { $_.chip -ne 'Nuvoton NCT6701D' })
+                    $badChip = (Get-FanProfile $sample.motherboard).chip
+                    $sample.channels = @($sample.channels | Where-Object { $_.chip -cne $badChip })
+                    $sample.controls = @()
                 }
             }
-            if ($null -ne $owned -and !$request.StartsWith("$owned,")) {
-                $controls[$owned].SetDefault()
+            if ($null -ne $owned -and !$request.StartsWith("$ownedIndex,")) {
+                $owned.SetDefault()
                 $owned = $null
             }
-            if ($request -match '^([0-6]),([0-9]{2,3})$') {
+            if ($request -match '^([0-9]{1,3}),([0-9]{2,3})$') {
                 $index = [int]$Matches[1]
                 $duty = [int]$Matches[2]
-                $rpm = @($sample.channels | Where-Object { $_.id -eq "/lpc/nct6701d/0/fan/$index" -and $_.value -gt 0 })
+                $p = Get-FanProfile $sample.motherboard
+                $rpm = @($sample.channels | Where-Object {
+                    $_.chip -ceq $p.chip -and $_.unit -eq 'RPM' -and $_.id -ceq "$($p.device)/fan/$index"
+                })
                 $temp = $sample.cpu_package_c
                 $control = $controls[$index]
-                if (!$sample.elevated -or $sample.controls -notcontains $index -or $rpm.Count -ne 1 -or
+                if (!$sample.elevated -or $null -eq $p -or $p.controls -notcontains $index -or
+                    $sample.controls -notcontains $index -or $null -eq $control -or
+                    $rpm.Count -ne 1 -or $rpm[0].value -le 0 -or
                     $null -eq $temp -or !($temp -gt 0 -and $temp -lt 120) -or
                     $duty -lt 40 -or $duty -gt 100 -or $control.MaxSoftwareValue -lt 100) {
-                    if ($null -ne $owned) { $controls[$owned].SetDefault(); $owned = $null }
+                    if ($null -ne $owned) { $owned.SetDefault(); $owned = $null }
                     $sample.control_error = 'Fan feedback or control unavailable'
                 } else {
                     $duty = [Math]::Max([double]$duty, [double]$control.MinSoftwareValue)
                     if ($temp -ge 85) { $duty = 100 } elseif ($temp -ge 75) { $duty = [Math]::Max(75.0, $duty) }
-                    $owned = $index
+                    $ownedIndex = $index
+                    $owned = $control
                     $control.SetSoftware([single]$duty)
                     $sample.applied = @($index, [int]$duty)
                 }
@@ -174,9 +195,9 @@ try {
             $next = $reader.ReadLineAsync()
             if (!$next.Wait(6000)) { break }
             $request = $next.Result
-        } while ($request -and $request -match '^(255,0|[0-6],[0-9]{2,3})$')
+        } while ($request -and $request -match '^(255,0|[0-9]{1,3},[0-9]{2,3})$')
     } finally {
-        try { if ($null -ne $owned) { $controls[$owned].SetDefault() } }
+        try { if ($null -ne $owned) { $owned.SetDefault() } }
         finally { $computer.Close() }
     }
 } catch {

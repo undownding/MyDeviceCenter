@@ -1,6 +1,10 @@
 #[cfg(windows)]
 use mdc_core::rgb::{self, KeyboardMode};
 #[cfg(windows)]
+fn module(name: &str) -> std::io::Result<std::path::PathBuf> {
+    Ok(std::path::Path::new("target").join(name))
+}
+#[cfg(windows)]
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
@@ -17,10 +21,7 @@ fn main() -> std::io::Result<()> {
             println!("亮度档和延时档只反映设置，无法据此读取瞬时亮度或呼吸周期。");
         }
         Some("--probe-memory") if args.next().is_none() => {
-            mdc_core::dram::probe(
-                std::path::Path::new("target/SmbusI801.bin"),
-                &mut std::io::stdout().lock(),
-            )?;
+            mdc_core::dram::probe(module, &mut std::io::stdout().lock())?;
         }
         Some("--solid") => {
             let target = args.next().unwrap_or_default();
@@ -42,9 +43,7 @@ fn main() -> std::io::Result<()> {
                         board.show(rgb::Zone::Strip(i), &[value; 120])?;
                     }
                 }
-                "memory" => {
-                    mdc_core::dram::apply(std::path::Path::new("target/SmbusI801.bin"), color)?
-                }
+                "memory" => mdc_core::dram::Memory::open(module)?.show(color)?,
                 _ => return Err(std::io::Error::other("Expected keyboard, argb or memory")),
             }
             println!("{target} #{} sent", color.hex());

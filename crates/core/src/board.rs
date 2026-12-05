@@ -51,61 +51,65 @@ pub struct Channel {
     pub value: f32,
 }
 
-// Firmware FanName strings in LHM's NCT6701D channel order. FanNameId
-// and the short labels printed on the board are separate identifiers.
-// The firmware has six tachometers and only five independent controls.
-// See docs/asus-fan-mapping.md for the SIO bank correspondence.
-pub type FanHeaders = [Option<&'static str>; 7];
-const TX_HEADERS: FanHeaders = [
-    Some("Chassis Fan 1"),
-    Some("CPU Fan"),
-    Some("Chassis Fan 2"),
-    Some("Chassis Fan 3"),
-    None,
-    Some("CPU Optional Fan"),
-    Some("AIO Pump"),
-];
-const TX_CONTROLS: [u8; 5] = [0, 1, 2, 3, 6];
-
-/// None for the layout means an unknown board. None inside it means the
-/// firmware lists no header for that channel.
-pub fn fan_headers(board: &str) -> Option<&'static FanHeaders> {
-    let board = board.trim();
-    (board.eq_ignore_ascii_case("ASUS TX GAMING B860M WIFI")
-        || board.eq_ignore_ascii_case("TX GAMING B860M WIFI"))
-    .then_some(&TX_HEADERS)
-}
-
-impl Channel {
-    pub fn fan_index(&self) -> Option<usize> {
-        if self.unit != "RPM" || self.chip != "Nuvoton NCT6701D" {
-            return None;
-        }
-        match self.id.strip_prefix("/lpc/nct6701d/0/fan/")?.as_bytes() {
-            [n @ b'0'..=b'6'] => Some((n - b'0') as usize),
-            _ => None,
-        }
-    }
-}
+mod profiles;
+use profiles::PROFILES;
+pub use profiles::{FanHeaders, FanProfile, fan_headers, fan_profile};
 
 impl Sensors {
     pub fn fan(&self, index: usize) -> Option<&Channel> {
-        self.channels.iter().find(|c| c.fan_index() == Some(index))
+        let profile = fan_profile(&self.motherboard)?;
+        let mut matches = self
+            .channels
+            .iter()
+            .filter(|c| profile.fan_index(c) == Some(index));
+        let channel = matches.next()?;
+        matches.next().is_none().then_some(channel)
     }
 
-    // Also applied to reports from older installed services.
+    /// Include unmapped tachometers without inventing a control index.
+    pub fn monitor_fans(&self) -> impl Iterator<Item = &Channel> {
+        let profile = fan_profile(&self.motherboard);
+        self.channels.iter().filter(move |c| {
+            c.unit == "RPM"
+                && !c.id.starts_with("/gpu-")
+                && profile.is_none_or(|p| p.fan_index(c).is_none_or(|i| p.headers[i].is_some()))
+        })
+    }
+
+    pub fn can_control(&self, i: u8) -> bool {
+        self.elevated
+            && self.controls.contains(&i)
+            && fan_profile(&self.motherboard).is_some_and(|p| p.allows(i))
+            && self.cpu_package_c.is_some_and(|t| t > 0. && t < 120.)
+            && self
+                .fan(i as usize)
+                .is_some_and(|c| c.value.is_finite() && c.value > 0.)
+    }
+
+    // Recheck older service reports too. Never infer write access from a matching chip alone.
     pub fn apply_fan_profile(&mut self) {
-        let Some(headers) = fan_headers(&self.motherboard) else {
+        let Some(profile) = fan_profile(&self.motherboard) else {
+            self.controls.clear();
+            self.applied = None;
             return;
         };
         for channel in &mut self.channels {
-            if let Some(i) = channel.fan_index()
-                && let Some(name) = headers[i]
+            if let Some(i) = profile.fan_index(channel)
+                && let Some(name) = profile.headers[i]
             {
                 name.clone_into(&mut channel.name);
             }
         }
-        self.controls.retain(|i| TX_CONTROLS.contains(i));
+        self.controls.retain(|&i| {
+            profile.allows(i)
+                && self
+                    .channels
+                    .iter()
+                    .filter(|c| profile.fan_index(c) == Some(i as usize))
+                    .count()
+                    == 1
+        });
+        self.applied = self.applied.filter(|a| self.controls.contains(&a[0]));
     }
 }
 
@@ -156,6 +160,10 @@ fn fan_policy(fan_type: u8) -> Result<FanPolicy, Box<dyn std::error::Error>> {
 }
 
 fn sensor_command() -> Result<Command, String> {
+    collector_command(include_str!("sensors.ps1"))
+}
+
+fn collector_command(script: &str) -> Result<Command, String> {
     let shell =
         std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing SystemRoot")?)
             .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
@@ -165,12 +173,11 @@ fn sensor_command() -> Result<Command, String> {
         // Windows PowerShell 5.1 needs its own built-in modules even under pwsh 7.
         .env_remove("PSModulePath")
         .env_remove("MDC_SENSOR_ARCHIVE")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            include_str!("sensors.ps1"),
-        ]);
+        .env(
+            "MDC_FAN_PROFILES",
+            serde_json::to_string(PROFILES).map_err(|e| e.to_string())?,
+        )
+        .args(["-NoProfile", "-NonInteractive", "-Command", script]);
     Ok(command)
 }
 
@@ -194,12 +201,25 @@ impl FanCommand {
     pub fn decode(bytes: [u8; 2]) -> io::Result<Self> {
         match bytes {
             [255, 0] => Ok(Self::Automatic),
-            [i, p @ 40..=100] if TX_CONTROLS.contains(&i) => Ok(Self::Duty(i, p)),
+            [i, p @ 40..=100] if PROFILES.iter().any(|p| p.allows(i)) => Ok(Self::Duty(i, p)),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Invalid fan request",
             )),
         }
+    }
+    /// The wire format only identifies a slot. Bind it to this sample before dispatch.
+    pub fn validate(self, sensors: &Sensors) -> io::Result<Self> {
+        let command = Self::decode(self.encode())?;
+        if let Self::Duty(i, _) = command
+            && !sensors.can_control(i)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Fan is read-only",
+            ));
+        }
+        Ok(command)
     }
     pub fn encode(self) -> [u8; 2] {
         match self {
@@ -243,7 +263,11 @@ pub fn watch(
         let Some(request) = publish(&mut report) else {
             break;
         };
-        let [i, p] = FanCommand::decode(request.encode())?.encode();
+        let Ok(sample) = &report.sensors else { break };
+        let Ok(command) = request.validate(sample) else {
+            break;
+        };
+        let [i, p] = command.encode();
         writeln!(input, "{i},{p}")?;
     }
     drop(input);
@@ -258,6 +282,46 @@ pub fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn powershell_collects_only_profile_controls_and_forgets_previous_samples() {
+        // Run the real collector functions under Windows PowerShell with in-memory
+        // hardware. Exclude both the DLL loader and the actual control loop.
+        let script = include_str!("sensors.ps1");
+        let functions = &script
+            [script.find("    $units =").unwrap()..script.find("    $controls = @{}").unwrap()];
+        let mock = r#"
+        $computer = [pscustomobject]@{ Hardware=@() }
+        $principal = [pscustomobject]@{}
+        $principal | Add-Member ScriptMethod IsInRole { $true }
+        $controls = @{}
+        $chip = [pscustomobject]@{ Name='Nuvoton NCT6701D'; Sensors=@() }
+        $chip | Add-Member ScriptMethod Update {}
+        foreach ($i in 0..6) {
+            $chip.Sensors += [pscustomobject]@{ SensorType='Control'; Control=1; Identifier="/lpc/nct6701d/0/control/$i" }
+        }
+        $board = [pscustomobject]@{ HardwareType='Motherboard'; Name='tx gaming b860m wifi'; SubHardware=@($chip) }
+        $board | Add-Member ScriptMethod Update {}
+        $computer.Hardware = @($board)
+        if (((Read-Sample).controls -join ',') -ne '0,1,2,3,6') { throw 'Unexpected controls' }
+        $board.Name += ' II'
+        if ((Read-Sample).controls.Count -or $controls.Count) { throw 'Stale controls' }
+        $board.Name = 'ASUS TX GAMING B860M WIFI'
+        $chip.Name = 'Other'
+        if ((Read-Sample).controls.Count -or $controls.Count) { throw 'Wrong chip' }
+        "#;
+        let out = collector_command(&format!(
+            "$ErrorActionPreference='Stop'\n{functions}\n{mock}"
+        ))
+        .unwrap()
+        .output()
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     #[test]
     fn request_cannot_address_unknown_channels_or_unsafe_duty() {
@@ -322,7 +386,8 @@ mod tests {
             "motherboard":"ASUS TX GAMING B860M WIFI II","elevated":false,
             "channels":[{"chip":"Nuvoton NCT6701D","id":"/lpc/nct6701d/0/fan/1","name":"Original","unit":"RPM","value":920}]
         }"#).unwrap();
-        assert_eq!(sample.fan(1).unwrap().name, "Original");
+        assert!(sample.fan(1).is_none());
+        assert_eq!(sample.channels[0].name, "Original");
         sample.motherboard = "TX GAMING B860M WIFI".into();
         for (chip, id, unit) in [
             ("Nuvoton NCT6701D", "/gpu-nvidia/0/fan/1", "RPM"),
@@ -339,6 +404,37 @@ mod tests {
             assert!(sample.fan(1).is_none());
             assert_eq!(sample.channels[0].name, "Original");
         }
+    }
+
+    #[test]
+    fn unknown_boards_keep_real_readings_but_cannot_replay_legacy_controls() {
+        let mut s = parse_sensors(br#"{
+            "motherboard":"Other","elevated":true,"cpu_package_c":42,
+            "controls":[1],"applied":[1,80],"channels":[
+              {"chip":"ITE","id":"/lpc/it/0/fan/10","name":"Case","unit":"RPM","value":0},
+              {"chip":"Nuvoton NCT6701D","id":"/lpc/nct6701d/0/fan/1","name":"Original","unit":"RPM","value":920},
+              {"chip":"GPU","id":"/gpu-amd/0/fan/1","name":"GPU","unit":"RPM","value":800}]
+        }"#).unwrap();
+        assert!(s.controls.is_empty() && s.applied.is_none());
+        assert_eq!(
+            s.monitor_fans()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Case", "Original"]
+        );
+        s.controls = vec![1];
+        let duty = FanCommand::Duty(1, 60);
+        assert!(duty.validate(&s).is_err());
+        assert!(FanCommand::Automatic.validate(&s).is_ok());
+        s.motherboard = " tx gaming b860m wifi ".into();
+        assert!(duty.validate(&s).is_ok());
+        s.channels[1].value = 0.;
+        assert!(duty.validate(&s).is_err());
+        s.channels[1].value = 920.;
+        s.channels[1].chip = "Other".into();
+        assert!(duty.validate(&s).is_err());
+        s.apply_fan_profile();
+        assert!(s.controls.is_empty());
     }
 
     #[test]

@@ -422,9 +422,29 @@ impl Telemetry {
             .or_else(|| self.system()?.board.as_deref())?;
         board::fan_headers(model)
     }
+    pub fn fan_read_only(&self) -> Option<&'static str> {
+        if let Some(s) = self.sensors() {
+            let Some(p) = board::fan_profile(&s.motherboard) else {
+                return Some("主板型号未适配");
+            };
+            if !s.channels.iter().any(|c| p.fan_index(c).is_some()) {
+                return Some("未检测到匹配的风扇传感器");
+            }
+            if !s.elevated || s.controls.is_empty() {
+                return Some("没有可用的调速接口");
+            }
+        } else if self.fan_headers().is_none() {
+            return Some(if self.system().and_then(|s| s.board.as_ref()).is_some() {
+                "主板型号未适配"
+            } else {
+                "等待识别主板"
+            });
+        }
+        None
+    }
     pub fn fan_label(&self, i: usize) -> String {
         self.fan_headers()
-            .and_then(|h| h[i])
+            .and_then(|h| h.get(i).copied().flatten())
             .or_else(|| self.sensors()?.fan(i).map(|c| c.name.as_str()))
             .filter(|n| !n.trim().is_empty() && !n.starts_with("Fan #"))
             .map_or_else(|| format!("风扇 {}", i + 1), str::to_owned)
@@ -548,6 +568,14 @@ impl Desktop {
                     .as_ref()
                     .and_then(|p| p.pawn_io_driver_state.clone().ok().flatten()),
             ),
+            (
+                "风扇控制",
+                Some(match d.fan_read_only() {
+                    Some(reason) => format!("只读 · {reason}"),
+                    None if d.sensors().is_none() => "型号已适配 · 等待连接".into(),
+                    None => "已适配 · 按通道检查反馈".into(),
+                }),
+            ),
             ("ASUS 风扇策略", Some(d.profile().into())),
             ("Aura HID", Some(d.hid("0B05:19AF").into())),
             ("CHERRY HID", Some(d.hid("046A:01BC").into())),
@@ -612,6 +640,7 @@ impl Desktop {
             .or(d.error.as_deref())
             .or_else(|| d.board.as_ref()?.sensors.as_ref().err().map(String::as_str))
             .or_else(|| {
+                d.fan_headers()?;
                 d.board
                     .as_ref()?
                     .fan_policy

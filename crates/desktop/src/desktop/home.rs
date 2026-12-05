@@ -161,14 +161,9 @@ fn metrics(
         sample.map(|s| s.cpu_usage_percent),
         "%",
     )];
-    let headers = sensors.and_then(|s| mdc_core::board::fan_headers(&s.motherboard));
-    let mut fans: Vec<_> = board()
-        .filter(|c| c.unit == "RPM")
-        .filter(|c| {
-            headers
-                .zip(c.fan_index())
-                .is_none_or(|(h, i)| h[i].is_some())
-        })
+    let mut fans: Vec<_> = sensors
+        .into_iter()
+        .flat_map(Sensors::monitor_fans)
         .map(|c| plain(&c.name, Some(c.value), "RPM"))
         .collect();
     let mut volts: Vec<_> = board()

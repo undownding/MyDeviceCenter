@@ -134,14 +134,18 @@ pub fn serve_monitor(
         if !connected || !running.load(Ordering::Acquire) {
             return None;
         }
-        if let Err(e) = &report.sensors {
-            failure = Some(e.clone());
-            return None;
-        }
+        let sensors = match &report.sensors {
+            Ok(sensors) => sensors,
+            Err(e) => {
+                failure = Some(e.clone());
+                return None;
+            }
+        };
         let reply = peer
-            .send(&Ok::<_, String>(report))
+            .send(&Ok::<_, String>(&*report))
             .and_then(|()| peer.receive(16, Duration::from_secs(3), running))
-            .and_then(FanCommand::decode);
+            .and_then(FanCommand::decode)
+            .and_then(|cmd| cmd.validate(sensors));
         connected = reply.is_ok();
         reply.ok()
     });

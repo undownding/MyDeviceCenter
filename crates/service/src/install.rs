@@ -21,7 +21,9 @@ use windows_sys::Win32::UI::Shell::{CSIDL_PROGRAM_FILES, SHGetFolderPathW};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const EXE: &str = "mdc-desktop.exe";
 const LEGACY_EXE: &str = "mdc-service.exe";
-const COMPONENTS: [&str; 2] = ["LibreHardwareMonitor-0.9.6.zip", "SmbusI801.bin"];
+fn components() -> impl Iterator<Item = &'static str> {
+    std::iter::once("LibreHardwareMonitor-0.9.6.zip").chain(mdc_core::dram::modules())
+}
 
 fn directory() -> io::Result<PathBuf> {
     let mut path = [0; 260];
@@ -69,7 +71,7 @@ pub fn install() -> Result<()> {
     fs::create_dir(&dir)?;
     let register = || -> Result<Service> {
         fs::copy(&source, dir.join(EXE))?;
-        for name in COMPONENTS {
+        for name in components() {
             let file = parent.join("target").join(name);
             let file = if file.is_file() {
                 file
@@ -129,7 +131,7 @@ fn remove_files() -> Result<()> {
     let dir = directory()?;
     // SCM can report Stopped shortly before Windows releases the executable.
     let start = Instant::now();
-    for name in [EXE, LEGACY_EXE].into_iter().chain(COMPONENTS) {
+    for name in [EXE, LEGACY_EXE].into_iter().chain(components()) {
         loop {
             match fs::remove_file(dir.join(name)) {
                 Err(e)

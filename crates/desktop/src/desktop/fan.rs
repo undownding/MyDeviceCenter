@@ -75,11 +75,11 @@ pub(super) fn display_order(name: &str) -> (u8, u32) {
 }
 
 fn channel_rows(
-    headers: Option<&mdc_core::board::FanHeaders>,
+    headers: &mdc_core::board::FanHeaders,
     label: impl Fn(usize) -> String,
 ) -> Vec<(usize, String)> {
-    let mut rows: Vec<_> = (0..7)
-        .filter(|&i| headers.is_none_or(|h| h[i].is_some()))
+    let mut rows: Vec<_> = (0..headers.len())
+        .filter(|&i| headers[i].is_some())
         .map(|i| (i, label(i)))
         .collect();
     rows.sort_by_key(|(_, name)| display_order(name));
@@ -109,7 +109,7 @@ impl Default for Channel {
     }
 }
 pub struct Fans {
-    channels: [Channel; 7],
+    channels: Vec<Channel>,
     selected: usize,
     auto_select: bool,
     node: usize,
@@ -120,7 +120,7 @@ pub struct Fans {
 impl Default for Fans {
     fn default() -> Self {
         Self {
-            channels: [Channel::default(); 7],
+            channels: vec![Channel::default()],
             selected: 0,
             auto_select: true,
             node: 3,
@@ -141,11 +141,7 @@ impl Fans {
         self.fault = false;
     }
     fn available(d: &Telemetry, i: usize) -> bool {
-        d.sensors().is_some_and(|s| {
-            s.elevated
-                && s.controls.contains(&(i as u8))
-                && s.cpu_package_c.is_some_and(|t| t > 0. && t < 120.)
-        }) && d.rpm(i).is_some_and(|rpm| rpm > 0.)
+        d.sensors().is_some_and(|s| s.can_control(i as u8))
     }
     pub fn request(&mut self, d: &Telemetry) -> FanCommand {
         let Some((i, channel)) = self.live else {
@@ -165,7 +161,11 @@ impl Fans {
     }
 
     fn channel(&self) -> Channel {
-        let mut c = self.channels[self.selected];
+        let mut c = self
+            .channels
+            .get(self.selected)
+            .copied()
+            .unwrap_or_default();
         if self.mode < 4 {
             c.points = preset(self.mode);
             c.fixed = false;
@@ -180,6 +180,9 @@ impl Fans {
                 c.fixed = false;
             }
             self.mode = 4;
+        }
+        if self.selected >= self.channels.len() {
+            self.channels.resize(self.selected + 1, Channel::default());
         }
         &mut self.channels[self.selected]
     }
@@ -371,7 +374,49 @@ impl Desktop {
         buttons
     }
     pub fn fans(&mut self, w: f32, h: f32, cx: &mut Context<Self>) -> Div {
-        let headers = self.data.fan_headers();
+        if let Some(reason) = self.data.fan_read_only() {
+            let mut panel = col()
+                .gap(px(18.))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(page_title("风扇监控"))
+                        .child(self.board_controls(cx)),
+                )
+                .child(label(
+                    format!("只读 · {reason}，不会发送调速指令。"),
+                    14.,
+                    MUTED,
+                ));
+            let mut count = 0;
+            if let Some(s) = self.data.sensors() {
+                for c in s.monitor_fans() {
+                    count += 1;
+                    panel = panel.child(
+                        row()
+                            .bg(rgb(PANEL))
+                            .p(px(14.))
+                            .gap(px(12.))
+                            .child(icon("fan", 18., DIM))
+                            .child(
+                                label(format!("{} · {}", c.chip, c.name), 14., TEXT)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(bold(format!("{:.0} RPM", c.value), 15.)),
+                    );
+                }
+            }
+            if count == 0 {
+                panel = panel.child(label("暂无风扇转速读数", 14., DIM));
+            }
+            return panel;
+        }
+        let headers = self.data.fan_headers().unwrap_or_default();
+        self.fan
+            .channels
+            .resize(headers.len().max(1), Channel::default());
         let rows = channel_rows(headers, |i| self.data.fan_label(i));
         // Keep the physical selection across refreshes, even if the list reorders.
         if (self.fan.auto_select || !rows.iter().any(|(i, _)| *i == self.fan.selected))
@@ -666,7 +711,7 @@ mod tests {
     #[test]
     fn sorted_rows_keep_physical_indices_and_skip_the_unused_header() {
         let headers = mdc_core::board::fan_headers("TX GAMING B860M WIFI").unwrap();
-        let rows = channel_rows(Some(headers), |i| headers[i].unwrap().to_owned());
+        let rows = channel_rows(headers, |i| headers[i].unwrap().to_owned());
         assert_eq!(
             rows.iter().map(|r| r.0).collect::<Vec<_>>(),
             [1, 5, 6, 0, 2, 3]

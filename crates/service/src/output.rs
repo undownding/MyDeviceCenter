@@ -126,12 +126,14 @@ fn play(
     notes.join(" · ")
 }
 
-fn memory_frame(effect: Effect) -> dram::Frame {
-    std::array::from_fn(|i| {
-        let pos = effect.led_position(i, dram::LEDS as usize);
-        let [_, r, g, b] = effect.hardware_color(pos, 0.).to_be_bytes();
-        dram::Color([r, g, b])
-    })
+fn memory_frame(effect: Effect, leds: usize) -> Vec<dram::Color> {
+    (0..leds)
+        .map(|i| {
+            let pos = effect.led_position(i, leds);
+            let [_, r, g, b] = effect.hardware_color(pos, 0.).to_be_bytes();
+            dram::Color([r, g, b])
+        })
+        .collect()
 }
 
 fn run(targets: Targets, effect: Effect, active: &AtomicBool, live: impl FnMut(String)) -> String {
@@ -173,24 +175,27 @@ fn run(targets: Targets, effect: Effect, active: &AtomicBool, live: impl FnMut(S
     if targets.memory && active.load(Ordering::Acquire) {
         if !effect.supports_memory() {
             notes.push("内存不支持此灯效，已跳过".into());
-        } else if !effect.animated() {
-            notes.push(
-                match crate::component("SmbusI801.bin")
-                    .and_then(|path| dram::apply_frame(&path, memory_frame(effect)))
-                {
-                    Ok(()) => "两条内存颜色回读一致".into(),
-                    Err(e) => format!("内存未确认。{e}"),
-                },
-            );
         } else {
-            match crate::component("SmbusI801.bin").and_then(|path| dram::Memory::open(&path)) {
-                Ok(mut memory) => outputs.push(Output {
-                    name: "两条内存".into(),
-                    send: Box::new(move |pixels| {
-                        let [_, r, g, b] = pixels[0].to_be_bytes();
-                        memory.show(dram::Color([r, g, b]))
-                    }),
-                }),
+            match dram::Memory::open(crate::component) {
+                Ok(mut memory) => {
+                    let info = memory.info();
+                    let name = format!("{} 条内存", info.count);
+                    if effect.animated() {
+                        outputs.push(Output {
+                            name,
+                            send: Box::new(move |pixels| {
+                                let [_, r, g, b] = pixels[0].to_be_bytes();
+                                memory.show(dram::Color([r, g, b]))
+                            }),
+                        });
+                    } else {
+                        let frame = memory_frame(effect, info.leds as usize);
+                        notes.push(match memory.show_frame(&frame) {
+                            Ok(()) => format!("{name}颜色回读一致"),
+                            Err(e) => format!("内存未确认。{e}"),
+                        });
+                    }
+                }
                 Err(e) => notes.push(format!("内存未确认。{e}")),
             }
         }
@@ -344,7 +349,15 @@ mod tests {
             );
             assert_eq!(status, "ARGB 已发送");
         }
-        let frame = memory_frame(effect);
+        for leds in [1, 3, 8, 12, 16] {
+            let frame = memory_frame(effect, leds);
+            assert_eq!(frame.len(), leds);
+            assert_eq!(frame[0], dram::Color([255, 0, 0]));
+            if leds > 1 {
+                assert_eq!(frame[leds - 1], dram::Color([0, 0, 255]));
+            }
+        }
+        let frame = memory_frame(effect, 8);
         assert_eq!(frame[0], dram::Color([255, 0, 0]));
         assert_eq!(frame[1], dram::Color([219, 0, 36]));
         assert_eq!(frame[7], dram::Color([0, 0, 255]));

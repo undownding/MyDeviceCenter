@@ -233,7 +233,11 @@ impl Desktop {
             1 if e.keyboard_mode().is_none() => return strip.bg(rgb(LINE)),
             2 if !e.supports_memory() => return strip.bg(rgb(LINE)),
             0 if e.mode == GRADIENT => self.lights.leds as usize,
-            2 if e.mode == GRADIENT => mdc_core::dram::LEDS as usize,
+            2 if e.mode == GRADIENT => self
+                .data
+                .system()
+                .and_then(|sys| sys.memory_rgb)
+                .map_or(1, |m| m.leds as usize),
             _ if e.mode == 4 => 30,
             _ => 1,
         };
@@ -247,10 +251,11 @@ impl Desktop {
         let l = &self.lights;
         let count = l.sync.iter().filter(|b| **b).count();
         let mut cards = row().gap(px(16.));
+        let memory = self.data.system().and_then(|sys| sys.memory_rgb);
         let models = [
             self.data.board_name(),
             "CHERRY MX 1.1 TKL",
-            "XPG DDR5 · ENE",
+            memory.map_or("未匹配内存配置", |m| m.name),
         ];
         let status = [
             if self.data.lighting_busy() {
@@ -261,8 +266,12 @@ impl Desktop {
             self.data.hid("046A:01BC"),
             if self.data.lighting_busy() {
                 "服务占用"
+            } else if self.data.system().is_none() {
+                "待检测"
+            } else if memory.is_some() {
+                "待服务验证"
             } else {
-                "需服务"
+                "未适配"
             },
         ];
         for i in 0..DEVICES.len() {
@@ -344,7 +353,7 @@ impl Desktop {
                     .gap(px(14.))
                     .child(icon("ram", 26., MUTED))
                     .child(label("内存 RGB", 15., TEXT))
-                    .child(label("支持恒亮、呼吸、双色渐变和关闭。服务通过 PawnIO 控制两条内存。", 13., MUTED)),
+                    .child(label("支持恒亮、呼吸、双色渐变和关闭。服务会验证 SMBus 控制器和内存固件。", 13., MUTED)),
             )
             .child(
                 row()

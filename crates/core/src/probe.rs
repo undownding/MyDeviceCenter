@@ -18,6 +18,7 @@ pub struct Report {
 pub struct SystemInfo {
     pub board: Option<String>,
     pub bios: Option<String>,
+    pub memory_rgb: Option<crate::dram::MemoryInfo>,
     pub memory_mt_s: Option<u32>,
     pub external_clock_mhz: Option<u32>,
 }
@@ -37,6 +38,8 @@ fn system_info() -> WMIResult<SystemInfo> {
     struct Dimm {
         #[serde(rename = "ConfiguredClockSpeed")]
         speed: Option<u32>,
+        #[serde(rename = "PartNumber")]
+        part: Option<String>,
     }
     #[derive(Deserialize)]
     struct Processor {
@@ -54,11 +57,17 @@ fn system_info() -> WMIResult<SystemInfo> {
     let boards: Vec<Board> = wmi.raw_query("SELECT Product FROM Win32_BaseBoard")?;
     let bios: Vec<Bios> = wmi.raw_query("SELECT SMBIOSBIOSVersion FROM Win32_BIOS")?;
     let memory: Vec<Dimm> =
-        wmi.raw_query("SELECT ConfiguredClockSpeed FROM Win32_PhysicalMemory")?;
+        wmi.raw_query("SELECT ConfiguredClockSpeed, PartNumber FROM Win32_PhysicalMemory")?;
     Ok(SystemInfo {
         external_clock_mhz,
         board: boards.into_iter().find_map(|b| b.product),
         bios: bios.into_iter().find_map(|b| b.version),
+        memory_rgb: crate::dram::preview(
+            &memory
+                .iter()
+                .map(|d| d.part.as_deref().unwrap_or_default())
+                .collect::<Vec<_>>(),
+        ),
         memory_mt_s: memory
             .into_iter()
             .filter_map(|d| d.speed)

@@ -202,7 +202,7 @@ impl Desktop {
             } else {
                 p.input(k)
             }
-        } else if self.page == Page::Fan {
+        } else if self.page == Page::Fan && self.data.fan_read_only().is_none() {
             self.fan.nudge(k)
         }
         cx.notify()
