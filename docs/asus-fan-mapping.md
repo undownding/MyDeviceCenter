@@ -1,4 +1,6 @@
-# TX GAMING B860M WIFI 的风扇接口映射
+# 华硕主板风扇接口映射
+
+## TX GAMING B860M WIFI
 
 主板固件列出六路测速和五路独立控制。LibreHardwareMonitor（LHM）按 Nuvoton NCT6701D 芯片顺序暴露七个槽位。两个列表的顺序不同。例如，Fan Xpert 的第一项是 CPU Fan，LHM 的第一项却是 Chassis Fan 1。应用按两边共有的 Super I/O 寄存器组编号（`SIOBank`）匹配接口，保留 LHM 原始索引收发指令。
 
@@ -12,11 +14,25 @@
 | Fan #6 | 5 | 0A | CPU Optional Fan | 1 | — | CPU_OPT，只读 |
 | Fan #7 | 6 | 0B | AIO Pump | 5 | 4 | AIO_PUMP |
 
-接口名描述主板接针。机箱内的位置、分线器后连接的风扇数量和风扇型号仍需看实际接线。表中缺少 09 组的测速和控制记录，因此桌面隐藏该槽位。仅凭缺少记录无法证明 PCB 没有焊接引脚。具名接口在停转或空载时仍显示 0 RPM，缺少读数时调节页显示“—”。
+## TUF GAMING B660M-PLUS WIFI D4
+
+主板固件同样列出六路测速和五路独立控制。LHM 按 Nuvoton NCT6798D 芯片顺序暴露七个槽位（`/lpc/nct6798d/0/fan/0` 至 `6` 与 `/lpc/nct6798d/0/control/0` 至 `6`），但各接口对应的 `SIOBank` 与 B860M 不同，`CPU OPT Fan` 位于 `03` 组且无独立控制记录，`0B` 组无固件记录。
+
+| 原显示 | LHM 索引 | SIOBank（十六进制） | 界面与 CLI 显示的 FanName | 测速 Sensor_Id | 控制 Index | 接针代号 |
+| --- | ---: | ---: | --- | ---: | ---: | --- |
+| Fan #1 | 0 | 01 | Chassis Fan 1 | 2 | 1 | CHA_FAN1 |
+| Fan #2 | 1 | 02 | CPU Fan | 0 | 0 | CPU_FAN |
+| Fan #3 | 2 | 03 | CPU OPT Fan | 1 | — | CPU_OPT，只读 |
+| Fan #4 | 3 | 08 | Chassis Fan 2 | 3 | 2 | CHA_FAN2 |
+| Fan #5 | 4 | 09 | Chassis Fan 3 | 4 | 3 | CHA_FAN3 |
+| Fan #6 | 5 | 0A | AIO Pump | 5 | 4 | AIO_PUMP |
+| Fan #7 | 6 | 0B | 桌面隐藏，CLI 保留原名 | — | — | — |
+
+接口名描述主板接针。机箱内的位置、分线器后连接的风扇数量和风扇型号仍需看实际接线。固件缺少对应组号的测速和控制记录时（B860M 的 `09` 组、B660M 的 `0B` 组），桌面隐藏该槽位。仅凭缺少记录无法证明 PCB 没有焊接引脚。具名接口在停转或空载时仍显示 0 RPM，缺少读数时调节页显示“—”。
 
 ## 显示顺序
 
-上表按芯片索引排列。调节页依次显示 CPU Fan、CPU Optional Fan、AIO Pump，最后是按编号升序排列的 Chassis Fan 1、2、3。控制面板把显卡等其他风扇放在水泵和机箱风扇之间，保留这些设备的相对顺序。调节页首次默认选中第一行，手动选择后按原始通道索引保留选择。排序不改变命令行顺序、调速目标或曲线归属。
+上表按芯片索引排列。调节页依次显示 CPU Fan、CPU Optional Fan（或 CPU OPT Fan）、AIO Pump，最后是按编号升序排列的 Chassis Fan 1、2、3。控制面板把显卡等其他风扇放在水泵和机箱风扇之间，保留这些设备的相对顺序。调节页首次默认选中第一行，手动选择后按原始通道索引保留选择。排序不改变命令行顺序、调速目标或曲线归属。
 
 这是本应用的显示规则。原版 DLL 有按控制 ID 重排的日志，本机校准文件按 CPU、机箱 1 至 3、水泵排列。Fan Xpert 插件 2.0.14 解析列表时沿用输入顺序，附近按 `index` 排序的代码处理的是温度源。现有证据不足以断言原版所有界面都按同一顺序显示。
 
@@ -50,11 +66,19 @@
 
 另行校验过官方 0606、1801、3410 三版 ZIP 的 SHA-256，核对了各版 CAP 中的名称及其组号，结果与 3011 一致。应用按主板型号适配，未逐版限制 BIOS。今后若固件改变接线描述，需要重新复核。
 
+### TUF GAMING B660M-PLUS WIFI D4 固件复核
+
+1. 从华硕官方服务器下载与实机一致的 [BIOS 4003](https://dlcdnets.asus.com/pub/ASUS/mb/BIOS/TUF-GAMING-B660M-PLUS-WIFI-D4-ASUS-4003.zip)。ZIP 的 SHA-256 为 `09D58E2BD255B2C086CE9ACB26B86388A012503F5C8C76164DBFFBCBB39F4F31`。只解压 CAP 文件，无需刷写。
+2. 从原始 CAP 的零基文件偏移 `0xBFE9C0` 读取 `0x4D8` 字节（结束位置 `0xBFEE98` 不含在内），该段 SHA-256 为 `AFDA80BA716CA30B897D3E4F0F618A6C264803C96BCA53F711CE4D42373EDA90`。
+3. 依据本机 `AsusFanCtrlSvc` 的 `Fan2.proto` 按 `asus.fan.Fan_Info` 解码，字段 1 和 2 分别是 `2` 和 `3`，字段 20 为五条 `FanCtrls`（`CPU Fan`、`Chassis Fan 1`、`Chassis Fan 2`、`Chassis Fan 3`、`AIO Pump`），字段 21 为六条 `FanRPMSensors`（增加只读的 `CPU OPT Fan`，组号 `03`）。
+4. 对照 LHM v0.9.6 `Nct677X.cs` 中 `NCT6798D` 的控制命令数组高字节（`01 02 03 08 09 0A 0B`），并与实机 LHM 0.9.6 读数及本机 `FanCalibrationData.xml` 交叉验证（`AIO Pump` 对应索引 5、默认 80% 占空比约 2571 RPM，`Chassis Fan 2` 未接线为 0 RPM，`Fan #7` 为 0 RPM）。
+5. 另行校验了官方 BIOS 1402（ZIP SHA-256 `C83A1CE2D0278E10CBD65A2E87E6B839053E808EBD72BC5562C75407CEBF5E40`）和 3801（ZIP SHA-256 `1507F8E1EC552D229B0312892CDC2F4B25C1E938CBAC9ABA0C2B3F6542081945`），名称与 `SIOBank` 映射完全一致。
+
 ## 实现和验证边界
 
-- [采集与解析](../crates/core/src/board.rs)对完整板名做匹配，允许省略 ASUS 前缀。只给 `Nuvoton NCT6701D` 的 `/lpc/nct6701d/0/fan/{i}` 转速记录改名。命令行保留七路原始索引，不同芯片、显卡和其他主板保留原名。
+- [采集与解析](../crates/core/src/board.rs)对完整板名做匹配，允许省略 ASUS 前缀。只给已适配主板对应 Super I/O 芯片（如 `Nuvoton NCT6701D` 的 `/lpc/nct6701d/0/fan/{i}`、`Nuvoton NCT6798D` 的 `/lpc/nct6798d/0/fan/{i}`）的转速记录改名。命令行保留七路原始索引，不同芯片、显卡和其他主板保留原名。
 - [桌面端](../crates/desktop/src/desktop/telemetry.rs)可处理旧服务发来的编号名称。连接前用 SMBIOS 型号预览。隐藏槽位不改变曲线、反馈或控制命令的索引。没有已知映射的主板继续显示名称或序号。
-- [采集脚本](../crates/core/src/sensors.ps1)和服务请求校验均只允许索引 0、1、2、3、6。固件表只能缩小可控范围，仍需实际控制接口、有效包温和正转速。旧服务需更新才能在服务端执行新限制。
+- [采集脚本](../crates/core/src/sensors.ps1)和服务请求校验均按当前主板配置限制可控索引（TX GAMING B860M WIFI 允许 0、1、2、3、6；TUF GAMING B660M-PLUS WIFI D4 允许 0、1、3、4、5）。固件表只能缩小可控范围，仍需实际控制接口、有效包温和正转速。旧服务需更新才能在服务端执行新限制。
 - `cargo test --workspace --locked` 覆盖顺序打乱、跨设备误匹配、旧服务报告、隐藏槽位、零转速及无独立控制的通道。复核实机时可用 `cargo run -p mdc-cli -- board 0` 对照接线。此次未进行逐路调速实验。
 
 运行时不加载华硕 DLL，不读取校准文件或固件镜像。仓库和便携包均不包含这些调研样本。

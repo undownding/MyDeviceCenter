@@ -65,7 +65,7 @@ impl FanLayout {
 pub(super) fn display_order(name: &str) -> (u8, u32) {
     match name {
         "CPU Fan" => (0, 0),
-        "CPU Optional Fan" => (1, 0),
+        "CPU Optional Fan" | "CPU OPT Fan" => (1, 0),
         "AIO Pump" => (2, 0),
         _ => match name.strip_prefix("Chassis Fan ") {
             Some(n) => (4, n.trim_start_matches('#').parse().unwrap_or(u32::MAX)),
@@ -716,11 +716,18 @@ mod tests {
             rows.iter().map(|r| r.0).collect::<Vec<_>>(),
             [1, 5, 6, 0, 2, 3]
         );
+        let b660_headers = mdc_core::board::fan_headers("TUF GAMING B660M-PLUS WIFI D4").unwrap();
+        let b660_rows = channel_rows(b660_headers, |i| b660_headers[i].unwrap().to_owned());
+        assert_eq!(
+            b660_rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            [1, 2, 5, 0, 3, 4]
+        );
         let mut names = [
             "Chassis Fan 10",
             "GPU Fan",
             "Chassis Fan 2",
             "GPU #1 Fan",
+            "CPU OPT Fan",
             "CPU Fan",
         ];
         names.sort_by_key(|n| display_order(n));
@@ -728,6 +735,7 @@ mod tests {
             names,
             [
                 "CPU Fan",
+                "CPU OPT Fan",
                 "GPU Fan",
                 "GPU #1 Fan",
                 "Chassis Fan 2",

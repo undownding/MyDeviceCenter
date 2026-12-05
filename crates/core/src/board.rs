@@ -142,21 +142,39 @@ fn fan_policy(fan_type: u8) -> Result<FanPolicy, Box<dyn std::error::Error>> {
         fan_type: u8,
     }
 
+    // Deserialize WMI outputs with a single PascalCase name per field; serde
+    // field aliases expand into duplicate entries for wmi's struct deserializer.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Output {
+        error_code: u32,
+        low_limit: Option<u32>,
+        mode: Option<String>,
+        profile: Option<String>,
+        source: Option<String>,
+    }
+
     let connection = WMIConnection::with_namespace_path(r"ROOT\WMI")?;
     let instances: Vec<AsusManagement> =
         connection.raw_query("SELECT * FROM ASUSManagement WHERE Active = TRUE")?;
     let instance = instances
         .first()
         .ok_or("No active ASUSManagement instance")?;
-    let policy: FanPolicy = connection.exec_instance_method::<AsusManagement, _>(
+    let output: Output = connection.exec_instance_method::<AsusManagement, _>(
         &instance.path,
         "GetFanPolicy",
         Input { fan_type },
     )?;
-    if policy.error_code != 0 {
-        return Err(format!("GetFanPolicy returned ErrorCode={}", policy.error_code).into());
+    if output.error_code != 0 {
+        return Err(format!("GetFanPolicy returned ErrorCode={}", output.error_code).into());
     }
-    Ok(policy)
+    Ok(FanPolicy {
+        error_code: output.error_code,
+        low_limit: output.low_limit,
+        mode: output.mode,
+        profile: output.profile,
+        source: output.source,
+    })
 }
 
 fn sensor_command() -> Result<Command, String> {
@@ -309,6 +327,15 @@ mod tests {
         $board.Name = 'ASUS TX GAMING B860M WIFI'
         $chip.Name = 'Other'
         if ((Read-Sample).controls.Count -or $controls.Count) { throw 'Wrong chip' }
+        $chip.Name = 'Nuvoton NCT6798D'
+        $chip.Sensors = @()
+        foreach ($i in 0..6) {
+            $chip.Sensors += [pscustomobject]@{ SensorType='Control'; Control=1; Identifier="/lpc/nct6798d/0/control/$i" }
+        }
+        $board.Name = 'tuf gaming b660m-plus wifi d4'
+        if (((Read-Sample).controls -join ',') -ne '0,1,3,4,5') { throw 'Unexpected B660M controls' }
+        $board.Name = 'ASUS TX GAMING B860M WIFI'
+        if ((Read-Sample).controls.Count -or $controls.Count) { throw 'Cross-board chip leak' }
         "#;
         let out = collector_command(&format!(
             "$ErrorActionPreference='Stop'\n{functions}\n{mock}"
@@ -325,18 +352,69 @@ mod tests {
 
     #[test]
     fn request_cannot_address_unknown_channels_or_unsafe_duty() {
-        assert!(FanCommand::decode([4, 100]).is_err());
-        assert!(FanCommand::decode([5, 100]).is_err());
         assert!(FanCommand::decode([7, 100]).is_err());
         assert!(FanCommand::decode([0, 39]).is_err());
         assert!(FanCommand::decode([0, 101]).is_err());
         for cmd in [
             FanCommand::Automatic,
+            FanCommand::Duty(5, 40),
             FanCommand::Duty(6, 40),
             FanCommand::Duty(0, 100),
         ] {
             assert_eq!(FanCommand::decode(cmd.encode()).unwrap(), cmd);
         }
+    }
+
+    #[test]
+    fn tuf_b660m_names_follow_lhm_ids_and_only_independent_controls_survive() {
+        let channels: Vec<_> = (0..7)
+            .rev()
+            .map(|i| {
+                serde_json::json!({
+                    "chip": "Nuvoton NCT6798D", "id": format!("/lpc/nct6798d/0/fan/{i}"),
+                    "name": format!("Fan #{}", i + 1), "unit": "RPM", "value": (i + 1) * 100
+                })
+            })
+            .collect();
+        let raw = serde_json::json!({
+            "motherboard": "ASUS TUF GAMING B660M-PLUS WIFI D4",
+            "elevated": true,
+            "cpu_package_c": 42.0,
+            "channels": channels,
+            "controls": [0, 1, 2, 3, 4, 5, 6]
+        });
+        let sample = parse_sensors(raw.to_string().as_bytes()).unwrap();
+        assert_eq!(sample.controls, [0, 1, 3, 4, 5]);
+        let expected = [
+            "Chassis Fan 1",
+            "CPU Fan",
+            "CPU OPT Fan",
+            "Chassis Fan 2",
+            "Chassis Fan 3",
+            "AIO Pump",
+            "Fan #7",
+        ];
+        for (i, name) in expected.iter().enumerate() {
+            let c = sample.fan(i).unwrap();
+            assert_eq!(c.name, *name);
+            assert_eq!(
+                fan_headers("TUF GAMING B660M-PLUS WIFI D4").unwrap()[i].unwrap_or("Fan #7"),
+                *name
+            );
+        }
+        assert_eq!(sample.monitor_fans().count(), 6);
+        assert!(
+            sample
+                .monitor_fans()
+                .all(|c| c.id != "/lpc/nct6798d/0/fan/6")
+        );
+        for i in [0, 1, 3, 4, 5] {
+            assert!(FanCommand::Duty(i, 60).validate(&sample).is_ok());
+        }
+        for i in [2, 6] {
+            assert!(FanCommand::Duty(i, 60).validate(&sample).is_err());
+        }
+        assert!(fan_headers("TUF GAMING B660M-PLUS WIFI").is_none());
     }
 
     #[test]
