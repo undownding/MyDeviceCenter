@@ -405,17 +405,18 @@ impl Fans {
 }
 
 fn cascade_move_node(points: &mut Curve, i: usize, x: i16, y: i16) {
-    let x0 = if i == 0 { 0 } else { points[i - 1].0 + 1 };
-    let x1 = if i == 7 { 100 } else { points[i + 1].0 - 1 };
-    let new_x = x.clamp(x0 as i16, x1 as i16) as u8;
+    // 为两侧节点预留至少 1°C 间隔；碰撞时逐级推动，直到曲线边界。
+    let new_x = x.clamp(i as i16, 100 - (points.len() - 1 - i) as i16) as u8;
     let new_y = y.clamp(0, 100) as u8;
     points[i] = (new_x, new_y);
     for j in (i + 1)..points.len() {
+        points[j].0 = points[j].0.max(points[j - 1].0 + 1);
         if points[j].1 < points[j - 1].1 {
             points[j].1 = points[j - 1].1;
         }
     }
     for j in (0..i).rev() {
+        points[j].0 = points[j].0.min(points[j + 1].0 - 1);
         if points[j].1 > points[j + 1].1 {
             points[j].1 = points[j + 1].1;
         }
@@ -987,8 +988,12 @@ mod tests {
         assert_eq!(f.config.mode, 4);
         assert!(f.config.controlled.contains(&0));
         assert!(!f.config.all_active);
-        // Dragging node 3 down to 0% cascades nodes 0..=3 down to 0% while keeping X bounded.
-        assert_eq!(f.channel().points[3], (64, 0));
+        // Node 3 pushes all right neighbors to the boundary and lowers left neighbors to 0%.
+        assert_eq!(f.channel().points[3], (96, 0));
+        assert_eq!(
+            f.channel().points.map(|p| p.0),
+            [25, 35, 45, 96, 97, 98, 99, 100]
+        );
         assert!(f.channel().points[0..=3].iter().all(|p| p.1 == 0));
         assert_eq!(f.channel().points[4].1, 60);
         f.selected = 1;
@@ -1020,6 +1025,80 @@ mod tests {
             [10, 10, 10, 50, 60, 80, 100, 100]
         );
         f.commit_drag();
+    }
+    #[test]
+    fn horizontal_collisions_push_only_reached_neighbors() {
+        let original = preset(1);
+        let mut points = original;
+        cascade_move_node(&mut points, 3, 44, 45);
+        assert_eq!(points.map(|p| p.0), [25, 35, 43, 44, 65, 72, 75, 100]);
+        points = original;
+        cascade_move_node(&mut points, 3, 30, 45);
+        assert_eq!(points.map(|p| p.0), [25, 28, 29, 30, 65, 72, 75, 100]);
+        points = original;
+        cascade_move_node(&mut points, 3, 70, 45);
+        assert_eq!(points.map(|p| p.0), [25, 35, 45, 70, 71, 72, 75, 100]);
+        points = original;
+        cascade_move_node(&mut points, 3, 74, 45);
+        assert_eq!(points.map(|p| p.0), [25, 35, 45, 74, 75, 76, 77, 100]);
+        assert_eq!(points.map(|p| p.1), original.map(|p| p.1));
+    }
+    #[test]
+    fn horizontal_cascade_reserves_space_at_both_boundaries() {
+        for i in 0..8 {
+            for x in [-100, 200] {
+                let mut points = preset(1);
+                cascade_move_node(&mut points, i, x, preset(1)[i].1 as i16);
+                assert_eq!(points[i].0, if x < 0 { i as u8 } else { 93 + i as u8 });
+                assert!(points.windows(2).all(|p| p[0].0 < p[1].0));
+                assert!(points.iter().all(|p| p.0 <= 100));
+                assert_eq!(points.map(|p| p.1), preset(1).map(|p| p.1));
+            }
+        }
+    }
+    #[test]
+    fn horizontal_drag_rebounds_and_supports_cancel_and_undo() {
+        let mut f = Fans::default();
+        let before = f.config.clone();
+        f.drag(Drag::Curve, 0.55, 0.55, true);
+        f.drag(Drag::Curve, 0.30, 0.55, false);
+        assert_eq!(
+            f.channel().points.map(|p| p.0),
+            [25, 28, 29, 30, 65, 72, 75, 100]
+        );
+        f.drag(Drag::Curve, 0.74, 0.55, false);
+        assert_eq!(
+            f.channel().points.map(|p| p.0),
+            [25, 35, 45, 74, 75, 76, 77, 100]
+        );
+        f.drag(Drag::Curve, 0.55, 0.55, false);
+        assert_eq!(f.channel().points, preset(1));
+        f.drag(Drag::Curve, 0.74, 0.55, false);
+        f.cancel_drag();
+        assert_eq!(f.config, before);
+        assert!(!f.dirty);
+        f.drag(Drag::Curve, 0.55, 0.55, true);
+        f.drag(Drag::Curve, 0.74, 0.55, false);
+        f.commit_drag();
+        assert_eq!(f.history.len(), 1);
+        f.undo();
+        assert_eq!(f.config, before);
+    }
+    #[test]
+    fn horizontal_keyboard_nudges_push_neighbors() {
+        let mut f = Fans::default();
+        f.move_node(64, 45, false);
+        f.nudge("right");
+        assert_eq!(
+            f.channel().points.map(|p| p.0),
+            [25, 35, 45, 65, 66, 72, 75, 100]
+        );
+        f.move_node(46, 45, false);
+        f.nudge("left");
+        assert_eq!(
+            f.channel().points.map(|p| p.0),
+            [25, 35, 44, 45, 66, 72, 75, 100]
+        );
     }
     #[test]
     fn undo_records_drag_on_release_and_clears_on_page_leave() {
