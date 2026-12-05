@@ -11,7 +11,8 @@ pub use host::dispatch;
 pub use install::{install, start, uninstall};
 
 use lighting::{Command, Status};
-use mdc_core::board::{FanCommand, Report};
+use mdc_core::board::{FanConfig, Report};
+use serde::{Deserialize, Serialize};
 use std::{
     io,
     sync::atomic::{AtomicBool, Ordering},
@@ -27,6 +28,20 @@ pub const NAME: &str = "MyDeviceCenter";
 pub const SERVICE_ARG: &str = "--service";
 pub const BOARD: &str = r"\\.\pipe\MyDeviceCenter.Board.v1";
 pub const LIGHTS: &str = r"\\.\pipe\MyDeviceCenter.Lights.v1";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BoardFrame {
+    pub report: Report,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<FanConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BoardReply {
+    #[default]
+    Keep,
+    SetConfig(FanConfig),
+}
 
 fn component(name: &str) -> io::Result<std::path::PathBuf> {
     let path = std::env::current_exe()?.with_file_name(name);
@@ -68,7 +83,7 @@ pub fn state() -> io::Result<State> {
 
 pub fn monitor(
     active: &AtomicBool,
-    publish: impl FnMut(Report) -> Option<FanCommand>,
+    publish: impl FnMut(BoardFrame) -> Option<BoardReply>,
 ) -> io::Result<()> {
     monitor_pipe(pipe::connect(BOARD)?, active, publish)
 }
@@ -76,22 +91,22 @@ pub fn monitor(
 fn monitor_pipe(
     mut peer: pipe::Pipe,
     active: &AtomicBool,
-    mut publish: impl FnMut(Report) -> Option<FanCommand>,
+    mut publish: impl FnMut(BoardFrame) -> Option<BoardReply>,
 ) -> io::Result<()> {
     if !active.load(Ordering::Acquire) {
         return Ok(());
     }
     peer.send(&"monitor")?;
     while active.load(Ordering::Acquire) {
-        let report: Result<Report, String> =
+        let frame: Result<BoardFrame, String> =
             peer.receive(262144, Duration::from_secs(20), active)?;
-        let Some(fan) = publish(report.map_err(io::Error::other)?) else {
+        let Some(reply) = publish(frame.map_err(io::Error::other)?) else {
             break;
         };
         if !active.load(Ordering::Acquire) {
             break;
         }
-        peer.send(&fan.encode())?;
+        peer.send(&reply)?;
     }
     Ok(())
 }
@@ -122,7 +137,7 @@ pub fn serve_lights(
 pub fn serve_monitor(
     peer: &mut pipe::Pipe,
     running: &AtomicBool,
-    collect: impl FnOnce(&mut dyn FnMut(&mut Report) -> Option<FanCommand>) -> io::Result<()>,
+    collect: impl FnOnce(&mut dyn FnMut(BoardFrame) -> Option<BoardReply>) -> io::Result<()>,
 ) -> io::Result<()> {
     let hello: String = peer.receive(32, Duration::from_secs(2), running)?;
     if hello != "monitor" {
@@ -130,22 +145,17 @@ pub fn serve_monitor(
     }
     let mut connected = true;
     let mut failure = None;
-    let result = collect(&mut |report| {
+    let result = collect(&mut |frame| {
         if !connected || !running.load(Ordering::Acquire) {
             return None;
         }
-        let sensors = match &report.sensors {
-            Ok(sensors) => sensors,
-            Err(e) => {
-                failure = Some(e.clone());
-                return None;
-            }
-        };
-        let reply = peer
-            .send(&Ok::<_, String>(&*report))
-            .and_then(|()| peer.receive(16, Duration::from_secs(3), running))
-            .and_then(FanCommand::decode)
-            .and_then(|cmd| cmd.validate(sensors));
+        if let Err(e) = &frame.report.sensors {
+            failure = Some(e.clone());
+            return None;
+        }
+        let reply: io::Result<BoardReply> = peer
+            .send(&Ok::<_, String>(&frame))
+            .and_then(|()| peer.receive(32768, Duration::from_secs(3), running));
         connected = reply.is_ok();
         reply.ok()
     });
@@ -190,9 +200,16 @@ mod tests {
                 .listen(&running, |peer| {
                     serve_monitor(peer, &running, |publish| {
                         sessions += 1;
-                        let mut report = sample();
-                        assert_eq!(publish(&mut report), Some(FanCommand::Automatic));
-                        assert_eq!(publish(&mut report), None);
+                        let frame = BoardFrame {
+                            report: sample(),
+                            config: None,
+                        };
+                        assert_eq!(publish(frame), Some(BoardReply::Keep));
+                        let frame2 = BoardFrame {
+                            report: sample(),
+                            config: None,
+                        };
+                        assert_eq!(publish(frame2), None);
                         tx.send(sessions).unwrap();
                         if sessions == 2 {
                             running.store(false, Ordering::Release);
@@ -213,10 +230,10 @@ mod tests {
             monitor_pipe(
                 pipe::open(&name, process::id()).unwrap(),
                 &AtomicBool::new(true),
-                |report| {
-                    assert_eq!(serde_json::to_value(report).unwrap(), expected);
+                |frame| {
+                    assert_eq!(serde_json::to_value(frame.report).unwrap(), expected);
                     count += 1;
-                    (count < 2).then_some(FanCommand::Automatic)
+                    (count < 2).then_some(BoardReply::Keep)
                 },
             )
             .unwrap();

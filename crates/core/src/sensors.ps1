@@ -71,7 +71,9 @@ try {
             motherboard = ''
             channels = @()
             controls = @()
+            fan_pwms = @()
             applied = $null
+            applied_fans = @()
             control_error = $null
         }
         $dimm = 0
@@ -113,13 +115,23 @@ try {
             foreach ($chip in $hardware.SubHardware) {
                 $chip.Update()
                 foreach ($s in $chip.Sensors) {
-                    if ($null -ne $profile -and $chip.Name -ceq $profile.chip -and
-                        $s.SensorType -eq 'Control' -and $null -ne $s.Control) {
-                        foreach ($slot in $profile.controls) {
-                            $idx = [int]$slot
-                            if ($profile.headers[$idx] -and $s.Identifier.ToString() -ceq "$($profile.device)/control/$idx") {
-                                $controls[$idx] = $s.Control
-                                $report.controls += $idx
+                    if ($null -ne $profile -and $chip.Name -ceq $profile.chip -and $s.SensorType -eq 'Control') {
+                        $sid = $s.Identifier.ToString()
+                        $prefix = "$($profile.device)/control/"
+                        if ($sid.StartsWith($prefix, [StringComparison]::Ordinal)) {
+                            $suffix = $sid.Substring($prefix.Length)
+                            if ($suffix -match '^(0|[1-9][0-9]*)$') {
+                                $idx = [int]$suffix
+                                if ($idx -lt $profile.headers.Count) {
+                                    $val = $s.Value
+                                    if ($null -ne $val -and ![float]::IsNaN($val) -and ![float]::IsInfinity($val)) {
+                                        $report.fan_pwms += ,@($idx, [double]$val)
+                                    }
+                                    if ($null -ne $s.Control -and $profile.headers[$idx] -and $profile.controls -contains $idx) {
+                                        $controls[$idx] = $s.Control
+                                        $report.controls += $idx
+                                    }
+                                }
                             }
                         }
                     }
@@ -139,8 +151,14 @@ try {
         $vcore = $sample.channels | Where-Object { $_.chip -ceq $p.chip -and $_.name -eq 'Vcore' }
         return $null -ne $vcore -and [Math]::Abs($vcore.value - $p.failed_vcore) -lt 0.001
     }
+    function Reset-OwnedControls($owned) {
+        foreach ($c in @($owned.Values)) {
+            try { $c.SetDefault() } catch { }
+        }
+        $owned.Clear()
+    }
     $controls = @{}
-    $owned = $null
+    $owned = @{}
     $request = '255,0'
     $reader = [IO.StreamReader]::new([Console]::OpenStandardInput())
     try {
@@ -150,7 +168,7 @@ try {
         do {
             $sample = Read-Sample
             if (Test-InvalidBoardSample $sample) {
-                if ($null -ne $owned) { $owned.SetDefault(); $owned = $null }
+                Reset-OwnedControls $owned
                 $computer.IsMotherboardEnabled = $false
                 $computer.IsMotherboardEnabled = $true
                 $sample = Read-Sample
@@ -158,46 +176,63 @@ try {
                     $badChip = (Get-FanProfile $sample.motherboard).chip
                     $sample.channels = @($sample.channels | Where-Object { $_.chip -cne $badChip })
                     $sample.controls = @()
+                    $sample.fan_pwms = @()
                 }
             }
-            if ($null -ne $owned -and !$request.StartsWith("$ownedIndex,")) {
-                $owned.SetDefault()
-                $owned = $null
+            $desired = @{}
+            if ($request -ne '255,0') {
+                foreach ($part in ($request -split ';')) {
+                    if ($part -match '^([0-9]{1,3}),([0-9]{1,3})$') {
+                        $desired[[int]$Matches[1]] = [int]$Matches[2]
+                    }
+                }
             }
-            if ($request -ne '255,0' -and $request -match '^([0-9]{1,3}),([0-9]{1,3})$') {
-                $index = [int]$Matches[1]
-                $duty = [int]$Matches[2]
+            foreach ($k in @($owned.Keys)) {
+                if (!$desired.ContainsKey($k)) {
+                    try { $owned[$k].SetDefault() } catch { }
+                    $owned.Remove($k)
+                }
+            }
+            if ($desired.Count -gt 0) {
                 $p = Get-FanProfile $sample.motherboard
-                $rpm = @($sample.channels | Where-Object {
-                    $_.chip -ceq $p.chip -and $_.unit -eq 'RPM' -and $_.id -ceq "$($p.device)/fan/$index"
-                })
                 $temp = $sample.cpu_package_c
-                $control = $controls[$index]
-                if (!$sample.elevated -or $null -eq $p -or $p.controls -notcontains $index -or
-                    $sample.controls -notcontains $index -or $null -eq $control -or
-                    $rpm.Count -ne 1 -or $rpm[0].value -le 0 -or
-                    $null -eq $temp -or !($temp -gt 0 -and $temp -lt 120) -or
-                    $duty -lt 0 -or $duty -gt 100 -or $control.MaxSoftwareValue -lt 100) {
-                    if ($null -ne $owned) { $owned.SetDefault(); $owned = $null }
-                    $sample.control_error = 'Fan feedback or control unavailable'
-                } else {
-                    $duty = [Math]::Max([double]$duty, [double]$control.MinSoftwareValue)
-                    if ($temp -ge 85) { $duty = 100 } elseif ($temp -ge 75) { $duty = [Math]::Max(75.0, $duty) }
-                    $ownedIndex = $index
-                    $owned = $control
-                    $control.SetSoftware([single]$duty)
-                    $sample.applied = @($index, [int]$duty)
+                foreach ($index in (@($desired.Keys) | Sort-Object)) {
+                    $duty = [int]$desired[$index]
+                    $rpm = @($sample.channels | Where-Object {
+                        $_.chip -ceq $p.chip -and $_.unit -eq 'RPM' -and $_.id -ceq "$($p.device)/fan/$index"
+                    })
+                    $control = $controls[$index]
+                    if (!$sample.elevated -or $null -eq $p -or $p.controls -notcontains $index -or
+                        $sample.controls -notcontains $index -or $null -eq $control -or
+                        $rpm.Count -ne 1 -or $rpm[0].value -le 0 -or
+                        $null -eq $temp -or !($temp -gt 0 -and $temp -lt 120) -or
+                        $duty -lt 0 -or $duty -gt 100 -or $control.MaxSoftwareValue -lt 100) {
+                        if ($owned.ContainsKey($index)) {
+                            try { $owned[$index].SetDefault() } catch { }
+                            $owned.Remove($index)
+                        }
+                        $sample.control_error = 'Fan feedback or control unavailable'
+                    } else {
+                        $duty = [Math]::Max([double]$duty, [double]$control.MinSoftwareValue)
+                        if ($temp -ge 85) { $duty = 100 } elseif ($temp -ge 75) { $duty = [Math]::Max(75.0, $duty) }
+                        $owned[$index] = $control
+                        $control.SetSoftware([single]$duty)
+                        $sample.applied_fans += ,@($index, [int]$duty)
+                    }
+                }
+                if ($sample.applied_fans.Count -gt 0) {
+                    $sample.applied = $sample.applied_fans[0]
                 }
             }
             [Console]::WriteLine((ConvertTo-Json -InputObject $sample -Depth 5 -Compress))
             if (!$env:MDC_SENSOR_ARCHIVE) { break }
-            # Stop driving the channel if the host stops sending its heartbeat.
+            # Stop driving the channels if the host stops sending its heartbeat.
             $next = $reader.ReadLineAsync()
             if (!$next.Wait(6000)) { break }
             $request = $next.Result
-        } while ($request -and $request -match '^(255,0|[0-9]{1,3},[0-9]{1,3})$')
+        } while ($request -and $request -match '^(255,0|[0-9]{1,3},[0-9]{1,3}(;[0-9]{1,3},[0-9]{1,3})*)$')
     } finally {
-        try { if ($null -ne $owned) { $owned.SetDefault() } }
+        try { Reset-OwnedControls $owned }
         finally { $computer.Close() }
     }
 } catch {

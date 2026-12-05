@@ -12,6 +12,7 @@ pub struct FanProfile {
     pub(super) device: &'static str,
     pub headers: &'static FanHeaders,
     pub(super) controls: &'static [u8],
+    pub(super) motherboard_temp: Option<&'static str>,
     // Some chips report a full-scale Vcore together with all-zero RPMs on failure.
     pub(super) failed_vcore: Option<f32>,
 }
@@ -31,6 +32,7 @@ pub(super) const PROFILES: &[FanProfile] = &[FanProfile {
         Some("AIO Pump"),
     ],
     controls: &[0, 1, 2, 3, 6],
+    motherboard_temp: Some("/lpc/nct6701d/0/temperature/2"),
     failed_vcore: Some(2.04),
 }];
 
@@ -60,7 +62,7 @@ impl FanProfile {
         let i = suffix.parse::<usize>().ok()?;
         (i < self.headers.len()).then_some(i)
     }
-    pub(super) fn allows(&self, i: u8) -> bool {
+    pub fn allows(&self, i: u8) -> bool {
         self.controls.contains(&i) && matches!(self.headers.get(i as usize), Some(Some(_)))
     }
 }

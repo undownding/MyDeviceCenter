@@ -243,12 +243,15 @@ pub fn dot(window: &mut Window, p: Point<Pixels>, radius: f32, color: u32) {
     );
 }
 pub fn line(window: &mut Window, pts: &[Point<Pixels>], width: f32, color: u32) {
+    line_rgba(window, pts, width, (color << 8) | 0xff);
+}
+pub fn line_rgba(window: &mut Window, pts: &[Point<Pixels>], width: f32, color: u32) {
     let mut path = PathBuilder::stroke(px(width));
     path.move_to(pts[0]);
     for &p in &pts[1..] {
         path.line_to(p);
     }
     if let Ok(p) = path.build() {
-        window.paint_path(p, rgb(color))
+        window.paint_path(p, rgba(color))
     }
 }

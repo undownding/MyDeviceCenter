@@ -510,7 +510,7 @@ impl Desktop {
             .child(
                 row()
                     .justify_between()
-                    .child(heading("风扇模式预览"))
+                    .child(heading("风扇模式"))
                     .child(link("调节曲线", cx, |s| s.page = Page::Fan)),
             )
             .child(self.presets(cx));

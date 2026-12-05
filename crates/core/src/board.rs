@@ -6,14 +6,14 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use wmi::WMIConnection;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Report {
     pub fan_type: u8,
     pub fan_policy: Result<FanPolicy, String>,
     pub sensors: Result<Sensors, String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FanPolicy {
     // WMI uses PascalCase. The service and CLI serialize snake_case JSON.
     #[serde(alias = "ErrorCode")]
@@ -28,7 +28,7 @@ pub struct FanPolicy {
     pub source: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Sensors {
     pub elevated: bool,
     pub cpu_package_c: Option<f32>,
@@ -37,12 +37,16 @@ pub struct Sensors {
     #[serde(default)]
     pub controls: Vec<u8>,
     #[serde(default)]
+    pub fan_pwms: Vec<(u8, f32)>,
+    #[serde(default)]
     pub applied: Option<[u8; 2]>,
+    #[serde(default)]
+    pub applied_fans: Vec<[u8; 2]>,
     #[serde(default)]
     pub control_error: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Channel {
     pub chip: String,
     pub id: String,
@@ -51,7 +55,12 @@ pub struct Channel {
     pub value: f32,
 }
 
+mod config;
 mod profiles;
+pub use config::{
+    ChannelConfig, Curve, FanConfig, PRESETS, TEMPS, controlled_duty, effective_temp, interpolate,
+    load_config, preset, save_config, service_config_path,
+};
 use profiles::PROFILES;
 pub use profiles::{FanHeaders, FanProfile, fan_headers, fan_profile};
 
@@ -86,11 +95,69 @@ impl Sensors {
                 .is_some_and(|c| c.value.is_finite() && c.value > 0.)
     }
 
+    pub fn fan_pwm(&self, index: usize) -> Option<f32> {
+        let profile = fan_profile(&self.motherboard)?;
+        if index >= profile.headers.len() {
+            return None;
+        }
+        self.fan_pwms
+            .iter()
+            .find(|&&(i, v)| i as usize == index && v.is_finite() && (0. ..=100.).contains(&v))
+            .map(|&(_, v)| v)
+    }
+
+    pub fn applied_duty(&self, index: u8) -> Option<u8> {
+        self.applied_fans
+            .iter()
+            .find(|a| a[0] == index)
+            .map(|a| a[1])
+            .or_else(|| self.applied.filter(|a| a[0] == index).map(|a| a[1]))
+    }
+
+    pub fn motherboard_temp_c(&self) -> Option<f32> {
+        let valid = |v: f32| v.is_finite() && v > 0. && v < 120.;
+        if let Some(profile) = fan_profile(&self.motherboard)
+            && let Some(id) = profile.motherboard_temp
+            && let Some(c) = self
+                .channels
+                .iter()
+                .find(|c| c.chip == profile.chip && c.id == id && c.unit == "C" && valid(c.value))
+        {
+            return Some(c.value);
+        }
+        self.channels
+            .iter()
+            .find(|c| {
+                c.unit == "C"
+                    && !c.id.starts_with("/gpu-")
+                    && matches!(c.name.as_str(), "Motherboard" | "System")
+                    && valid(c.value)
+            })
+            .map(|c| c.value)
+    }
+
+    pub fn gpu_temp_c(&self) -> Option<f32> {
+        self.channels
+            .iter()
+            .filter(|c| {
+                c.id.starts_with("/gpu-")
+                    && c.unit == "C"
+                    && c.name == "GPU Core"
+                    && c.value.is_finite()
+                    && c.value > 0.
+                    && c.value < 120.
+            })
+            .map(|c| c.value)
+            .reduce(f32::max)
+    }
+
     // Recheck older service reports too. Never infer write access from a matching chip alone.
     pub fn apply_fan_profile(&mut self) {
         let Some(profile) = fan_profile(&self.motherboard) else {
             self.controls.clear();
+            self.fan_pwms.clear();
             self.applied = None;
+            self.applied_fans.clear();
             return;
         };
         for channel in &mut self.channels {
@@ -109,7 +176,14 @@ impl Sensors {
                     .count()
                     == 1
         });
-        self.applied = self.applied.filter(|a| self.controls.contains(&a[0]));
+        self.fan_pwms.retain(|&(i, v)| {
+            (i as usize) < profile.headers.len() && v.is_finite() && (0. ..=100.).contains(&v)
+        });
+        self.applied_fans.retain(|a| self.controls.contains(&a[0]));
+        self.applied = self
+            .applied
+            .filter(|a| self.controls.contains(&a[0]))
+            .or_else(|| self.applied_fans.first().copied());
     }
 }
 
@@ -189,30 +263,46 @@ fn sensors() -> Result<Sensors, String> {
     parse_sensors(&output.stdout)
 }
 
-/// Only one channel may be controlled in a session at a time. The helper never
-/// receives an executable, a script, a path or an arbitrary hardware register.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+/// Session-only software PWM targets for one or more verified motherboard slots.
+/// Any previously controlled slot omitted from `Duties` is returned to automatic
+/// motherboard control. The helper never receives a script, path or raw register.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum FanCommand {
     #[default]
     Automatic,
-    Duty(u8, u8),
+    Duties(Vec<[u8; 2]>),
 }
 impl FanCommand {
-    pub fn decode(bytes: [u8; 2]) -> io::Result<Self> {
-        match bytes {
-            [255, 0] => Ok(Self::Automatic),
-            [i, p @ 0..=100] if PROFILES.iter().any(|p| p.allows(i)) => Ok(Self::Duty(i, p)),
-            _ => Err(io::Error::new(
+    pub fn duty(i: u8, p: u8) -> Self {
+        Self::Duties(vec![[i, p]])
+    }
+    pub fn decode(entries: Vec<[u8; 2]>) -> io::Result<Self> {
+        if entries.is_empty() {
+            return Ok(Self::Automatic);
+        }
+        if entries.len() > 32 {
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Invalid fan request",
-            )),
+            ));
         }
+        let mut seen = Vec::with_capacity(entries.len());
+        for &[i, p] in &entries {
+            if p > 100 || !PROFILES.iter().any(|prof| prof.allows(i)) || seen.contains(&i) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid fan request",
+                ));
+            }
+            seen.push(i);
+        }
+        Ok(Self::Duties(entries))
     }
-    /// The wire format only identifies a slot. Bind it to this sample before dispatch.
+    /// The wire format only identifies slots. Bind them to this sample before dispatch.
     pub fn validate(self, sensors: &Sensors) -> io::Result<Self> {
         let command = Self::decode(self.encode())?;
-        if let Self::Duty(i, _) = command
-            && !sensors.can_control(i)
+        if let Self::Duties(ref entries) = command
+            && entries.iter().any(|&[i, _]| !sensors.can_control(i))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -221,10 +311,21 @@ impl FanCommand {
         }
         Ok(command)
     }
-    pub fn encode(self) -> [u8; 2] {
+    pub fn encode(&self) -> Vec<[u8; 2]> {
         match self {
-            Self::Automatic => [255, 0],
-            Self::Duty(i, p) => [i, p],
+            Self::Automatic => Vec::new(),
+            Self::Duties(entries) => entries.clone(),
+        }
+    }
+    fn wire_line(&self) -> String {
+        match self {
+            Self::Automatic => "255,0".into(),
+            Self::Duties(entries) if entries.is_empty() => "255,0".into(),
+            Self::Duties(entries) => entries
+                .iter()
+                .map(|[i, p]| format!("{i},{p}"))
+                .collect::<Vec<_>>()
+                .join(";"),
         }
     }
 }
@@ -267,8 +368,7 @@ pub fn watch(
         let Ok(command) = request.validate(sample) else {
             break;
         };
-        let [i, p] = command.encode();
-        writeln!(input, "{i},{p}")?;
+        writeln!(input, "{}", command.wire_line())?;
     }
     drop(input);
     let output = child.wait_with_output()?;
@@ -324,21 +424,96 @@ mod tests {
     }
 
     #[test]
+    fn powershell_applies_and_releases_multiple_fans_without_error() {
+        let script = include_str!("sensors.ps1");
+        let functions = &script
+            [script.find("    $units =").unwrap()..script.find("    $controls = @{}").unwrap()];
+        let apply_block = &script[script.find("            $desired = @{}").unwrap()
+            ..script.find("            [Console]::WriteLine").unwrap()];
+        let mock = format!(
+            r#"
+        $computer = [pscustomobject]@{{ Hardware=@() }}
+        $principal = [pscustomobject]@{{}}
+        $principal | Add-Member ScriptMethod IsInRole {{ $true }}
+        $controls = @{{}}
+        $owned = @{{}}
+        $log = New-Object System.Collections.ArrayList
+        $cpu = [pscustomobject]@{{ HardwareType='Cpu'; Name='CPU'; Sensors=@([pscustomobject]@{{ SensorType='Temperature'; Name='CPU Package'; Value=42.0; Identifier='/intelcpu/0/temperature/16' }}) }}
+        $cpu | Add-Member ScriptMethod Update {{}}
+        $chip = [pscustomobject]@{{ Name='Nuvoton NCT6701D'; Sensors=@() }}
+        $chip | Add-Member ScriptMethod Update {{}}
+        foreach ($i in 0..6) {{
+            $slot = $i
+            $ctrl = [pscustomobject]@{{ Slot=$slot; MinSoftwareValue=0; MaxSoftwareValue=100 }}
+            $ctrl | Add-Member ScriptMethod SetSoftware {{ param($v) [void]$log.Add("set:$($this.Slot):$([int]$v)") }}
+            $ctrl | Add-Member ScriptMethod SetDefault {{ [void]$log.Add("def:$($this.Slot)") }}
+            $chip.Sensors += [pscustomobject]@{{ SensorType='Control'; Control=$ctrl; Value=(30.0 + $i); Identifier="/lpc/nct6701d/0/control/$i" }}
+            $chip.Sensors += [pscustomobject]@{{ SensorType='Fan'; Name="Fan #$($i+1)"; Value=([single](800 + $i * 10)); Identifier="/lpc/nct6701d/0/fan/$i" }}
+        }}
+        $chip.Sensors += [pscustomobject]@{{ SensorType='Temperature'; Name='Temperature #2'; Value=28.0; Identifier='/lpc/nct6701d/0/temperature/2' }}
+        $board = [pscustomobject]@{{ HardwareType='Motherboard'; Name='ASUS TX GAMING B860M WIFI'; SubHardware=@($chip) }}
+        $board | Add-Member ScriptMethod Update {{}}
+        $computer.Hardware = @($cpu, $board)
+        foreach ($request in @('0,5;1,35;2,20;6,80', '1,50', '255,0')) {{
+            $sample = Read-Sample
+            {apply_block}
+            [Console]::WriteLine((ConvertTo-Json -InputObject $sample -Depth 5 -Compress))
+        }}
+        [Console]::WriteLine("LOG:" + ($log -join ','))
+        "#
+        );
+        let out = collector_command(&format!(
+            "$ErrorActionPreference='Stop'\n{functions}\n{mock}"
+        ))
+        .unwrap()
+        .output()
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let lines: Vec<_> = stdout.lines().collect();
+        assert_eq!(lines.len(), 4);
+        let first = parse_sensors(lines[0].as_bytes()).unwrap();
+        assert_eq!(first.applied_fans, [[0, 5], [1, 35], [2, 20], [6, 80]]);
+        assert_eq!(first.fan_pwm(0), Some(30.0));
+        assert_eq!(first.motherboard_temp_c(), Some(28.0));
+        let second = parse_sensors(lines[1].as_bytes()).unwrap();
+        assert_eq!(second.applied_fans, [[1, 50]]);
+        let third = parse_sensors(lines[2].as_bytes()).unwrap();
+        assert!(third.applied_fans.is_empty());
+        assert!(lines[3].contains("set:0:5,set:1:35,set:2:20,set:6:80"));
+        assert!(
+            lines[3].contains("def:0") && lines[3].contains("def:2") && lines[3].contains("def:6")
+        );
+        assert!(lines[3].ends_with("def:1"));
+    }
+
+    #[test]
     fn request_cannot_address_unknown_channels_or_unsafe_duty() {
-        assert!(FanCommand::decode([4, 100]).is_err());
-        assert!(FanCommand::decode([5, 100]).is_err());
-        assert!(FanCommand::decode([7, 100]).is_err());
-        assert!(FanCommand::decode([0, 101]).is_err());
-        assert!(FanCommand::decode([255, 1]).is_err());
+        assert!(FanCommand::decode(vec![[4, 100]]).is_err());
+        assert!(FanCommand::decode(vec![[5, 100]]).is_err());
+        assert!(FanCommand::decode(vec![[7, 100]]).is_err());
+        assert!(FanCommand::decode(vec![[0, 101]]).is_err());
+        assert!(FanCommand::decode(vec![[255, 1]]).is_err());
+        assert!(FanCommand::decode(vec![[0, 50], [0, 60]]).is_err());
         for cmd in [
             FanCommand::Automatic,
-            FanCommand::Duty(0, 0),
-            FanCommand::Duty(1, 15),
-            FanCommand::Duty(6, 40),
-            FanCommand::Duty(0, 100),
+            FanCommand::duty(0, 0),
+            FanCommand::duty(1, 15),
+            FanCommand::Duties(vec![[0, 35], [1, 50], [2, 20], [6, 80]]),
+            FanCommand::duty(6, 40),
+            FanCommand::duty(0, 100),
         ] {
             assert_eq!(FanCommand::decode(cmd.encode()).unwrap(), cmd);
         }
+        assert_eq!(FanCommand::Automatic.wire_line(), "255,0");
+        assert_eq!(
+            FanCommand::Duties(vec![[0, 5], [1, 40], [6, 80]]).wire_line(),
+            "0,5;1,40;6,80"
+        );
     }
 
     #[test]
@@ -425,13 +600,13 @@ mod tests {
             ["Case", "Original"]
         );
         s.controls = vec![1];
-        let duty = FanCommand::Duty(1, 60);
-        assert!(duty.validate(&s).is_err());
+        let duty = FanCommand::duty(1, 60);
+        assert!(duty.clone().validate(&s).is_err());
         assert!(FanCommand::Automatic.validate(&s).is_ok());
         s.motherboard = " tx gaming b860m wifi ".into();
-        assert!(duty.validate(&s).is_ok());
+        assert!(duty.clone().validate(&s).is_ok());
         s.channels[1].value = 0.;
-        assert!(duty.validate(&s).is_err());
+        assert!(duty.clone().validate(&s).is_err());
         s.channels[1].value = 920.;
         s.channels[1].chip = "Other".into();
         assert!(duty.validate(&s).is_err());
@@ -448,7 +623,7 @@ mod tests {
             ).map_err(|e| e.to_string()),
             sensors: Ok(Sensors {
                 elevated:true, cpu_package_c:Some(51.), motherboard:"ASUS".into(),
-                channels:vec![],controls:vec![],applied:None,control_error:None
+                channels:vec![],controls:vec![],fan_pwms:vec![],applied:None,applied_fans:vec![],control_error:None
             }),
         };
         let mut bytes = serde_json::to_vec(&report).unwrap();

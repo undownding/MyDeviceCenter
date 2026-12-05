@@ -2,7 +2,7 @@ use super::*;
 use crate::service::Setup;
 use async_channel::Sender;
 use mdc_service::{
-    State,
+    BoardReply, State,
     lighting::{Command, Effect, Status, Targets},
 };
 use std::sync::mpsc;
@@ -74,7 +74,11 @@ enum Event {
     Sample(Box<Snapshot>),
     Probe(Box<probe::Report>),
     Error(String),
-    Board(Box<board::Report>, mpsc::SyncSender<board::FanCommand>),
+    Board(
+        Box<board::Report>,
+        Option<board::FanConfig>,
+        mpsc::SyncSender<BoardReply>,
+    ),
     BoardBusy,
     Stopped(String),
     Service(std::io::Result<State>),
@@ -211,14 +215,15 @@ impl Telemetry {
                             }
                             Event::Probe(p) => d.probe = Some(p),
                             Event::Error(err) => d.error = Some(err),
-                            Event::Board(mut b, reply) => {
+                            Event::Board(mut b, service_config, reply) => {
                                 if d.active.load(Ordering::Acquire) {
                                     d.waiting_for_board = false;
                                     if let Ok(sensors) = &mut b.sensors {
                                         sensors.apply_fan_profile();
                                     }
                                     d.board = Some(b);
-                                    let _ = reply.send(ui.fan.request(d));
+                                    ui.fan.sync_from_service(service_config, d.fan_headers());
+                                    let _ = reply.send(ui.fan.take_reply(d));
                                 }
                             }
                             Event::BoardBusy => d.waiting_for_board = true,
@@ -226,7 +231,6 @@ impl Telemetry {
                                 let expected = !d.active.load(Ordering::Acquire)
                                     || d.setup_pending == Some(Setup::Uninstall)
                                     || d.service == Some(State::Missing);
-                                ui.fan.release();
                                 d.pending = false;
                                 d.waiting_for_board = false;
                                 d.active.store(false, Ordering::Release);
@@ -276,7 +280,6 @@ impl Telemetry {
                                         if action == Setup::Uninstall {
                                             d.service = Some(State::Missing);
                                             d.active.store(false, Ordering::Release);
-                                            ui.fan.release();
                                         }
                                     }
                                     Err(e) => {
@@ -413,6 +416,27 @@ impl Telemetry {
     pub fn rpm(&self, i: usize) -> Option<f32> {
         self.sensors()?.fan(i).map(|c| c.value)
     }
+    pub fn fan_pwm(&self, i: usize) -> Option<f32> {
+        self.sensors()?.fan_pwm(i)
+    }
+    pub fn temps(&self) -> [Option<f32>; 3] {
+        let valid = |t: f32| t.is_finite() && t > 0. && t < 120.;
+        let cpu = self
+            .sensors()
+            .and_then(|s| s.cpu_package_c)
+            .filter(|&t| valid(t));
+        let gpu = self
+            .sensors()
+            .and_then(board::Sensors::gpu_temp_c)
+            .or_else(|| {
+                self.gpu()
+                    .and_then(|g| g.temperature_c)
+                    .map(|v| v as f32)
+                    .filter(|&t| valid(t))
+            });
+        let board = self.sensors().and_then(board::Sensors::motherboard_temp_c);
+        [cpu, gpu, board]
+    }
     pub fn fan_headers(&self) -> Option<&'static board::FanHeaders> {
         // Without a live sample, the SMBIOS model still identifies the preview.
         let model = self
@@ -480,9 +504,10 @@ impl Telemetry {
             let result = monitor_when_free(
                 &active,
                 || {
-                    mdc_service::monitor(&active, |r| {
+                    mdc_service::monitor(&active, |frame| {
                         let (reply, rx) = mpsc::sync_channel(1);
-                        tx.send_blocking(Event::Board(Box::new(r), reply)).ok()?;
+                        tx.send_blocking(Event::Board(Box::new(frame.report), frame.config, reply))
+                            .ok()?;
                         rx.recv_timeout(Duration::from_secs(2)).ok()
                     })
                 },
@@ -606,7 +631,7 @@ impl Desktop {
                                 if d.waiting_for_board {
                                     "另一个窗口正在使用主板监控。通道释放后将自动连接。"
                                 } else if d.service_running() {
-                                    "桌面启动时自动连接。停止监控会交还风扇控制，灯效可继续运行。"
+                                    "桌面启动时自动连接。关闭窗口后，已启用的风扇曲线和灯效仍由服务继续维持。"
                                 } else {
                                     "安装或启动服务需管理员确认。服务就绪后自动连接主板监控。"
                                 },

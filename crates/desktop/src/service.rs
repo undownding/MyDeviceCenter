@@ -2,7 +2,8 @@ use std::{io, sync::atomic::AtomicBool};
 pub fn check() -> io::Result<()> {
     let mut count = 0;
     let mut error = String::new();
-    mdc_service::monitor(&AtomicBool::new(true), |report| {
+    mdc_service::monitor(&AtomicBool::new(true), |frame| {
+        let report = frame.report;
         let s = match report.sensors {
             Ok(s) => s,
             Err(e) => {
@@ -27,7 +28,7 @@ pub fn check() -> io::Result<()> {
                 .and_then(|p| p.profile.as_deref())
         );
         count += 1;
-        (count < 2).then_some(mdc_core::board::FanCommand::Automatic)
+        (count < 2).then_some(mdc_service::BoardReply::Keep)
     })?;
     if count != 2 {
         return Err(io::Error::other(format!("No second board report: {error}")));
