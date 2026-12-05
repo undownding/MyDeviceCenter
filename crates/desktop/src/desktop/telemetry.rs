@@ -3,7 +3,7 @@ use crate::service::Setup;
 use async_channel::Sender;
 use mdc_service::{
     State,
-    lighting::{Command, Effect, Status, Targets},
+    lighting::{Command, DeviceStatus, Effect, Status, Targets},
 };
 use std::sync::mpsc;
 use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
@@ -92,6 +92,7 @@ pub struct Telemetry {
     pub note: String,
     pub lighting_note: String,
     pub lighting_running: bool,
+    pub lighting_devices: [DeviceStatus; 3],
     service: Option<State>,
     setup_pending: Option<Setup>,
     setup_error: Option<String>,
@@ -109,9 +110,36 @@ impl Drop for Telemetry {
     }
 }
 
+#[derive(Default)]
+struct LightingDiscovery {
+    service: Option<u32>,
+}
+
+impl LightingDiscovery {
+    fn command(&mut self, pid: Option<u32>, command: Command) -> Command {
+        if pid.is_none() {
+            self.service = None;
+        }
+        if pid.is_some() && self.service != pid && matches!(command, Command::Status) {
+            Command::Probe
+        } else {
+            command
+        }
+    }
+
+    fn replied(&mut self, pid: u32, probing: bool, reply: &std::io::Result<Status>) {
+        // A transport failure or active playback has not accepted discovery.
+        // Keep retrying on idle polls without replacing explicit user actions.
+        if probing && reply.as_ref().is_ok_and(|status| !status.running) {
+            self.service = Some(pid);
+        }
+    }
+}
+
 // Serialize actions and polling so an old status cannot overtake an apply/stop reply.
 fn service_loop(requests: mpsc::Receiver<Action>, events: Sender<Event>) {
     let mut next = Duration::ZERO;
+    let mut discovery = LightingDiscovery::default();
     loop {
         let command = match requests.recv_timeout(next) {
             Ok(Action::Setup(action)) => {
@@ -128,18 +156,22 @@ fn service_loop(requests: mpsc::Receiver<Action>, events: Sender<Event>) {
         };
         next = Duration::from_secs(2);
         let state = mdc_service::state();
-        let running = matches!(state, Ok(State::Running(_)));
+        let pid = match &state {
+            Ok(State::Running(pid)) => Some(*pid),
+            _ => None,
+        };
+        let command = discovery.command(pid, command);
         if events.send_blocking(Event::Service(state)).is_err() {
             break;
         }
-        if running {
+        if let Some(pid) = pid {
             if !matches!(command, Command::Status) {
                 next = Duration::from_millis(350);
             }
-            if events
-                .send_blocking(Event::Lights(mdc_service::lights(command)))
-                .is_err()
-            {
+            let probing = matches!(command, Command::Probe);
+            let result = mdc_service::lights(command);
+            discovery.replied(pid, probing, &result);
+            if events.send_blocking(Event::Lights(result)).is_err() {
                 break;
             }
         }
@@ -209,7 +241,9 @@ impl Telemetry {
                                 d.time = clock();
                                 count += 1;
                             }
-                            Event::Probe(p) => d.probe = Some(p),
+                            Event::Probe(p) => {
+                                d.probe = Some(p);
+                            }
                             Event::Error(err) => d.error = Some(err),
                             Event::Board(mut b, reply) => {
                                 if d.active.load(Ordering::Acquire) {
@@ -246,6 +280,9 @@ impl Telemetry {
                             Event::Service(state) => {
                                 match state {
                                     Ok(state) => {
+                                        if d.service != Some(state) {
+                                            d.lighting_devices = Default::default();
+                                        }
                                         d.service = Some(state);
                                         if d.auto_connect.should_connect(state)
                                             && !d.pending
@@ -265,6 +302,7 @@ impl Telemetry {
                                 if !d.service_running() {
                                     d.lighting_running = false;
                                     d.lighting_note.clear();
+                                    d.lighting_devices = Default::default();
                                 }
                             }
                             Event::Setup(result) => {
@@ -288,8 +326,12 @@ impl Telemetry {
                                 Ok(status) => {
                                     d.lighting_running = status.running;
                                     d.lighting_note = status.note;
+                                    d.lighting_devices = status.devices;
                                 }
-                                Err(e) => d.lighting_note = format!("灯光服务通信失败。{e}"),
+                                Err(e) => {
+                                    d.lighting_devices = Default::default();
+                                    d.lighting_note = format!("灯光服务通信失败。{e}");
+                                }
                             },
                             Event::Timeout => {
                                 eprintln!("Desktop smoke test timed out");
@@ -319,6 +361,7 @@ impl Telemetry {
             note: String::new(),
             lighting_note: String::new(),
             lighting_running: false,
+            lighting_devices: Default::default(),
             service: None,
             setup_pending: None,
             setup_error: None,
@@ -738,6 +781,65 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lighting_discovery_retries_transport_failures_and_active_playback() {
+        let mut discovery = LightingDiscovery::default();
+        let poll = |d: &mut LightingDiscovery| d.command(Some(10), Command::Status);
+        assert!(matches!(poll(&mut discovery), Command::Probe));
+        discovery.replied(10, true, &Err(std::io::ErrorKind::NotFound.into()));
+        assert!(matches!(poll(&mut discovery), Command::Probe));
+        discovery.replied(
+            10,
+            true,
+            &Ok(Status {
+                running: true,
+                ..Status::default()
+            }),
+        );
+        assert!(matches!(poll(&mut discovery), Command::Probe));
+        discovery.replied(
+            10,
+            true,
+            &Ok(Status {
+                devices: [DeviceStatus::Pending; 3],
+                ..Status::default()
+            }),
+        );
+        assert!(matches!(poll(&mut discovery), Command::Status));
+        assert!(matches!(
+            discovery.command(Some(11), Command::Status),
+            Command::Probe
+        ));
+        // A disconnect permits a fresh probe even if Windows reuses the PID.
+        discovery.command(None, Command::Status);
+        assert!(matches!(poll(&mut discovery), Command::Probe));
+    }
+
+    #[test]
+    fn lighting_discovery_preserves_explicit_user_commands() {
+        let mut discovery = LightingDiscovery::default();
+        let effect = Effect::default().apply(Targets {
+            keyboard: false,
+            memory: true,
+            strips: false,
+            header: 0,
+            leds: 0,
+        });
+        assert!(matches!(
+            discovery.command(Some(10), effect),
+            Command::Apply(..)
+        ));
+        discovery.replied(10, false, &Ok(Status::default()));
+        assert!(matches!(
+            discovery.command(Some(10), Command::Stop),
+            Command::Stop
+        ));
+        assert!(matches!(
+            discovery.command(Some(10), Command::Status),
+            Command::Probe
+        ));
+    }
 
     #[test]
     fn home_only_prompts_to_install_or_start_the_service() {

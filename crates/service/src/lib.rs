@@ -246,11 +246,13 @@ mod tests {
                                 playing = true;
                             }
                             Command::Status => assert!(playing),
+                            Command::Probe => panic!("unexpected discovery in playback test"),
                             Command::Stop => {
                                 playing = false;
                             }
                         }
                         Ok(Status {
+                            devices: Default::default(),
                             running: playing,
                             note: "灯效".into(),
                         })

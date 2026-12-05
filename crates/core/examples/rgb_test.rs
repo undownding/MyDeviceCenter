@@ -8,6 +8,9 @@ fn module(name: &str) -> std::io::Result<std::path::PathBuf> {
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some("--probe-board") if args.next().is_none() => {
+            println!("{:#?}", rgb::Board::open()?.layout());
+        }
         Some("--probe-keyboard") if args.next().is_none() => {
             let s = rgb::Keyboard::open()?.settings()?;
             println!(
@@ -34,13 +37,19 @@ fn main() -> std::io::Result<()> {
             let value = u32::from_be_bytes([0, r, g, b]);
             match target.as_str() {
                 "keyboard" => rgb::set_keyboard(KeyboardMode::Static, value, 100, 50)?,
-                "argb" => {
+                "argb" | "argb-native" | "argb-effect" => {
                     let mut board = rgb::Board::open()?;
                     if board.layout().strips == 0 {
                         return Err(std::io::Error::other("No ARGB zones"));
                     }
                     for i in 0..board.layout().strips {
-                        board.show(rgb::Zone::Strip(i), &[value; 120])?;
+                        if target == "argb-effect" {
+                            board.show_argb_static(i, value)?;
+                        } else if target == "argb-native" {
+                            board.show_static(rgb::Zone::Strip(i), value)?;
+                        } else {
+                            board.show(rgb::Zone::Strip(i), &[value; 120])?;
+                        }
                     }
                 }
                 "memory" => {

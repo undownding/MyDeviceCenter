@@ -152,14 +152,35 @@ pub fn hsv(h: f32, s: f32, v: f32) -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Command {
     Status,
+    /// Inspect device identities without changing colors, modes or addresses.
+    Probe,
     Apply(Targets, Effect),
     /// One complete ANSI TKL canvas in desktop order. No device offsets on the wire.
     PerKey(Vec<u32>),
     Stop,
 }
 
+/// In card order: motherboard ARGB, keyboard, memory. These are service results,
+/// independent of passive inventory and of whether an animation is still running.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceStatus {
+    #[default]
+    Unknown,
+    Pending,
+    Ready,
+    Unavailable,
+    Sent,
+    Verified,
+    Playing,
+    Failed,
+    Skipped,
+    Stopped,
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Status {
     pub running: bool,
     pub note: String,
+    #[serde(default)]
+    pub devices: [DeviceStatus; 3],
 }
