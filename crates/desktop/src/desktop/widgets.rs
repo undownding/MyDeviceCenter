@@ -90,7 +90,21 @@ pub fn btn(
     cx: &mut Context<Desktop>,
     act: impl Fn(&mut Desktop) + 'static,
 ) -> Stateful<Div> {
-    tap(name, cx, act)
+    btn_enabled(name, true, cx, act)
+}
+pub fn btn_enabled(
+    name: &'static str,
+    enabled: bool,
+    cx: &mut Context<Desktop>,
+    act: impl Fn(&mut Desktop) + 'static,
+) -> Stateful<Div> {
+    let button = if enabled {
+        tap(name, cx, act)
+    } else {
+        // 禁用时保留按钮布局，不注册点击和悬停交互。
+        row().id(name).opacity(0.45)
+    };
+    button
         .px(px(13.))
         .h(px(32.))
         .text_size(px(13.))
@@ -243,12 +257,15 @@ pub fn dot(window: &mut Window, p: Point<Pixels>, radius: f32, color: u32) {
     );
 }
 pub fn line(window: &mut Window, pts: &[Point<Pixels>], width: f32, color: u32) {
+    line_rgba(window, pts, width, (color << 8) | 0xff);
+}
+pub fn line_rgba(window: &mut Window, pts: &[Point<Pixels>], width: f32, color: u32) {
     let mut path = PathBuilder::stroke(px(width));
     path.move_to(pts[0]);
     for &p in &pts[1..] {
         path.line_to(p);
     }
     if let Ok(p) = path.build() {
-        window.paint_path(p, rgb(color))
+        window.paint_path(p, rgba(color))
     }
 }

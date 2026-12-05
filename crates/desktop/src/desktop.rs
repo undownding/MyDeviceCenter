@@ -60,7 +60,7 @@ impl Desktop {
             confirm_remove: false,
             picker: None,
             palette: picker::load(),
-            fan: Default::default(),
+            fan: fan::Fans::load(),
             lights: Default::default(),
             drag: None,
             focus,
@@ -192,10 +192,11 @@ impl Desktop {
             self.picker = None;
             if self.confirm_remove {
                 self.confirm_remove = false;
+            } else if self.drag.take().is_some() {
+                self.fan.cancel_drag();
             } else if self.page == Page::Settings {
                 self.page = Page::Home;
             }
-            self.drag = None;
         } else if let Some(p) = &mut self.picker {
             if k == "enter" {
                 self.commit_color()
@@ -211,6 +212,9 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.page != Page::Fan {
+            self.fan.clear_history();
+        }
         let viewport = window.viewport_size();
         let inset = if viewport.width < px(1200.) { 24. } else { 32. };
         let w = f32::from(viewport.width) - self.rail_width() - 2. * inset;
@@ -250,11 +254,20 @@ impl Render for Desktop {
                 if e.pressed_button == Some(MouseButton::Left) && s.drag.is_some() {
                     s.adjust(e.position, false);
                     cx.notify()
-                } else {
-                    s.drag = None;
+                } else if s.drag.take().is_some() {
+                    s.fan.commit_drag();
+                    cx.notify()
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, _| s.drag = None))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    if s.drag.take().is_some() {
+                        s.fan.commit_drag();
+                        cx.notify()
+                    }
+                }),
+            )
             .child(self.titlebar(window))
             .child(
                 // A tracked focus handle prevents the default mouse-down action.
