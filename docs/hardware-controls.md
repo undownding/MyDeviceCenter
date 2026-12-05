@@ -26,9 +26,12 @@ foreach ($action in '--uninstall', '--install') {
 2. 在 **风扇调节** 中点击 **安静**、**标准**、**加速** 或 **全速**，会立即对全部具备有效温度、正转速和控制接口的通道生效（自动跳过只读或空载通道）。
 3. 选中某一路风扇后，拖动曲线节点、切换 **固定转速** 或调整固定占空比，会自动切到 **自定义** 并立即对当前风扇生效；在曲线底部勾选 **CPU**、**GPU** 或 **主板** 温度源时，曲线以已勾选温度源中的最高温度为准，修改温度源和加减速时间不会切换预设。点击 **恢复主板自动控制** 可交回全部已接管风扇的控制权。
 
-TX GAMING B860M WIFI 的控制面板和调节页按[固件风扇表](asus-fan-mapping.md)显示华硕原名。`CPU Fan`、`Chassis Fan 1` 至 `Chassis Fan 3` 和 `AIO Pump` 有独立控制记录，`CPU Optional Fan` 只显示转速。原第 5 路没有对应的固件记录，桌面隐藏它，`mdc board` 仍保留原始读数。具名接口即使是 0 RPM 也会显示。未适配的主板保留传感器名称或编号。
+TX GAMING B860M WIFI 和 TUF GAMING B660M-PLUS WIFI D4 的控制面板与调节页均按[固件风扇表](asus-fan-mapping.md)显示华硕原名，具名接口即使是 0 RPM 也会显示，未适配的主板保留传感器名称或编号：
 
-当前写入范围限于该板的 Nuvoton NCT6701D，控制索引为 0、1、2、3 和 6。控制请求范围为 0% 至 100%，并尊重接口的最低值。CPU 包温达到 75 °C 时下限升至 75%，达到 85 °C 时请求全速。这些是本程序的保护阈值。
+- **TX GAMING B860M WIFI**（`Nuvoton NCT6701D`）：`CPU Fan`、`Chassis Fan 1` 至 `Chassis Fan 3` 和 `AIO Pump` 有独立控制记录（控制索引 0、1、2、3、6）；`CPU Optional Fan` 只显示转速；原第 5 路（索引 4）桌面隐藏，`mdc board` 仍保留原始读数。
+- **TUF GAMING B660M-PLUS WIFI D4**（`Nuvoton NCT6798D`）：`CPU Fan`、`Chassis Fan 1` 至 `Chassis Fan 3` 和 `AIO Pump` 有独立控制记录（控制索引 0、1、3、4、5）；`CPU OPT Fan` 只显示转速；原第 7 路（索引 6）桌面隐藏，`mdc board` 仍保留原始读数。
+
+当前写入范围限于已适配主板对应的 Super I/O 芯片与上述控制索引。控制请求范围为 0% 至 100%，并尊重接口的最低值。CPU 包温达到 75 °C 时下限升至 75%，达到 85 °C 时请求全速。这些是本程序的保护阈值。
 
 服务在后台持有当前 `FanConfig` 并持久化到 `%ProgramData%\MyDeviceCenter\fans.json`（桌面端启动时只读加载，修改统一经命名管道交由服务落盘）。只要服务运行且配置处于启用状态，关闭桌面窗口不会释放风扇控制；点击 **恢复主板自动控制** 或停止/移除服务时，采集脚本会调用 LibreHardwareMonitor 的 [IControl.SetDefault](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/IControl.cs) 交回全部已接管风扇的控制权。进程被强制终止时无法保证清理代码执行。首次使用应在现场观察温度与转速，确认恢复自动控制有效。
 

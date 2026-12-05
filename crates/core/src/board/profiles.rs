@@ -17,22 +17,43 @@ pub struct FanProfile {
 }
 
 // Indices are LHM slots, not firmware display order. See docs/asus-fan-mapping.md.
-pub(super) const PROFILES: &[FanProfile] = &[FanProfile {
-    models: &["ASUS TX GAMING B860M WIFI", "TX GAMING B860M WIFI"],
-    chip: "Nuvoton NCT6701D",
-    device: "/lpc/nct6701d/0",
-    headers: &[
-        Some("Chassis Fan 1"),
-        Some("CPU Fan"),
-        Some("Chassis Fan 2"),
-        Some("Chassis Fan 3"),
-        None,
-        Some("CPU Optional Fan"),
-        Some("AIO Pump"),
-    ],
-    controls: &[0, 1, 2, 3, 6],
-    failed_vcore: Some(2.04),
-}];
+pub(super) const PROFILES: &[FanProfile] = &[
+    FanProfile {
+        models: &["ASUS TX GAMING B860M WIFI", "TX GAMING B860M WIFI"],
+        chip: "Nuvoton NCT6701D",
+        device: "/lpc/nct6701d/0",
+        headers: &[
+            Some("Chassis Fan 1"),
+            Some("CPU Fan"),
+            Some("Chassis Fan 2"),
+            Some("Chassis Fan 3"),
+            None,
+            Some("CPU Optional Fan"),
+            Some("AIO Pump"),
+        ],
+        controls: &[0, 1, 2, 3, 6],
+        failed_vcore: Some(2.04),
+    },
+    FanProfile {
+        models: &[
+            "ASUS TUF GAMING B660M-PLUS WIFI D4",
+            "TUF GAMING B660M-PLUS WIFI D4",
+        ],
+        chip: "Nuvoton NCT6798D",
+        device: "/lpc/nct6798d/0",
+        headers: &[
+            Some("Chassis Fan 1"),
+            Some("CPU Fan"),
+            Some("CPU OPT Fan"),
+            Some("Chassis Fan 2"),
+            Some("Chassis Fan 3"),
+            Some("AIO Pump"),
+            None,
+        ],
+        controls: &[0, 1, 3, 4, 5],
+        failed_vcore: None,
+    },
+];
 
 pub fn fan_profile(board: &str) -> Option<&'static FanProfile> {
     PROFILES.iter().find(|p| {
