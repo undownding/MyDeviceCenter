@@ -28,7 +28,7 @@ foreach ($action in '--uninstall', '--install') {
 
 TX GAMING B860M WIFI 的控制面板和调节页按[固件风扇表](asus-fan-mapping.md)显示华硕原名。`CPU Fan`、`Chassis Fan 1` 至 `Chassis Fan 3` 和 `AIO Pump` 有独立控制记录，`CPU Optional Fan` 只显示转速。原第 5 路没有对应的固件记录，桌面隐藏它，`mdc board` 仍保留原始读数。具名接口即使是 0 RPM 也会显示。未适配的主板保留传感器名称或编号。
 
-当前写入范围限于该板的 Nuvoton NCT6701D，控制索引为 0、1、2、3 和 6。控制请求下限为 40%，并尊重接口的最低值。CPU 包温达到 75 °C 时下限升至 75%，达到 85 °C 时请求全速。这些是本程序的保护阈值。
+当前写入范围限于该板的 Nuvoton NCT6701D，控制索引为 0、1、2、3 和 6。控制请求范围为 0% 至 100%，并尊重接口的最低值。CPU 包温达到 75 °C 时下限升至 75%，达到 85 °C 时请求全速。这些是本程序的保护阈值。
 
 服务每次采样后等待桌面返回自动控制或指定通道和占空比。断线、请求无效或 3 秒内没有回复时，服务关闭采集输入。采集脚本再次核对温度和转速。切换通道、反馈失效、控制会话断开或等待指令超过 6 秒时，脚本尝试调用 LibreHardwareMonitor 的 [IControl.SetDefault](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/IControl.cs)。进程被强制终止时无法保证清理代码执行。首次使用应在现场观察温度与转速，确认恢复自动控制有效。
 

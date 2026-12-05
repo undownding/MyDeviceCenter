@@ -201,7 +201,7 @@ impl FanCommand {
     pub fn decode(bytes: [u8; 2]) -> io::Result<Self> {
         match bytes {
             [255, 0] => Ok(Self::Automatic),
-            [i, p @ 40..=100] if PROFILES.iter().any(|p| p.allows(i)) => Ok(Self::Duty(i, p)),
+            [i, p @ 0..=100] if PROFILES.iter().any(|p| p.allows(i)) => Ok(Self::Duty(i, p)),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Invalid fan request",
@@ -328,10 +328,12 @@ mod tests {
         assert!(FanCommand::decode([4, 100]).is_err());
         assert!(FanCommand::decode([5, 100]).is_err());
         assert!(FanCommand::decode([7, 100]).is_err());
-        assert!(FanCommand::decode([0, 39]).is_err());
         assert!(FanCommand::decode([0, 101]).is_err());
+        assert!(FanCommand::decode([255, 1]).is_err());
         for cmd in [
             FanCommand::Automatic,
+            FanCommand::Duty(0, 0),
+            FanCommand::Duty(1, 15),
             FanCommand::Duty(6, 40),
             FanCommand::Duty(0, 100),
         ] {

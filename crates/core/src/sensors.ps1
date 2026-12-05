@@ -164,7 +164,7 @@ try {
                 $owned.SetDefault()
                 $owned = $null
             }
-            if ($request -match '^([0-9]{1,3}),([0-9]{2,3})$') {
+            if ($request -ne '255,0' -and $request -match '^([0-9]{1,3}),([0-9]{1,3})$') {
                 $index = [int]$Matches[1]
                 $duty = [int]$Matches[2]
                 $p = Get-FanProfile $sample.motherboard
@@ -177,7 +177,7 @@ try {
                     $sample.controls -notcontains $index -or $null -eq $control -or
                     $rpm.Count -ne 1 -or $rpm[0].value -le 0 -or
                     $null -eq $temp -or !($temp -gt 0 -and $temp -lt 120) -or
-                    $duty -lt 40 -or $duty -gt 100 -or $control.MaxSoftwareValue -lt 100) {
+                    $duty -lt 0 -or $duty -gt 100 -or $control.MaxSoftwareValue -lt 100) {
                     if ($null -ne $owned) { $owned.SetDefault(); $owned = $null }
                     $sample.control_error = 'Fan feedback or control unavailable'
                 } else {
@@ -195,7 +195,7 @@ try {
             $next = $reader.ReadLineAsync()
             if (!$next.Wait(6000)) { break }
             $request = $next.Result
-        } while ($request -and $request -match '^(255,0|[0-9]{1,3},[0-9]{2,3})$')
+        } while ($request -and $request -match '^(255,0|[0-9]{1,3},[0-9]{1,3})$')
     } finally {
         try { if ($null -ne $owned) { $owned.SetDefault() } }
         finally { $computer.Close() }

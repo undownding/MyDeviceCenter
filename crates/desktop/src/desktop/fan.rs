@@ -289,7 +289,7 @@ fn controlled_duty(c: Channel, t: f32, prev: Option<u8>) -> u8 {
             last.saturating_sub(step(c.fall)),
             last.saturating_add(step(c.rise)),
         )
-        .clamp(if t >= 75. { 75 } else { 40 }, 100)
+        .clamp(if t >= 75. { 75 } else { 0 }, 100)
 }
 
 fn plot(b: Bounds<Pixels>, win: &mut Window, c: Channel, node: usize, temp: Option<f32>) {
@@ -660,7 +660,7 @@ impl Desktop {
                     .child(page_title("风扇调节"))
                     .child(label(
                         format!(
-                            "固件策略 {} · 应用后仅控制一路，最低 40%，85 °C 全速",
+                            "固件策略 {} · 应用后仅控制一路，75 °C 起 75%，85 °C 全速",
                             self.data.profile()
                         ),
                         13.,
@@ -745,7 +745,8 @@ mod tests {
             fall: 100,
             ..Default::default()
         };
-        assert_eq!(controlled_duty(c, 50., Some(40)), 40);
+        assert_eq!(controlled_duty(c, 50., Some(40)), 30);
+        assert_eq!(controlled_duty(c, 50., Some(10)), 1);
         assert_eq!(controlled_duty(c, 76., Some(40)), 75);
         assert_eq!(controlled_duty(c, 85., Some(40)), 100);
         assert_eq!(controlled_duty(c, 40., Some(90)), 80);
