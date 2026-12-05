@@ -12,7 +12,6 @@ pub struct FanProfile {
     pub(super) device: &'static str,
     pub headers: &'static FanHeaders,
     pub(super) controls: &'static [u8],
-    pub(super) motherboard_temp: Option<&'static str>,
     // Some chips report a full-scale Vcore together with all-zero RPMs on failure.
     pub(super) failed_vcore: Option<f32>,
 }
@@ -32,7 +31,6 @@ pub(super) const PROFILES: &[FanProfile] = &[FanProfile {
         Some("AIO Pump"),
     ],
     controls: &[0, 1, 2, 3, 6],
-    motherboard_temp: Some("/lpc/nct6701d/0/temperature/2"),
     failed_vcore: Some(2.04),
 }];
 
@@ -49,6 +47,26 @@ pub fn fan_headers(board: &str) -> Option<&'static FanHeaders> {
 }
 
 impl FanProfile {
+    pub(super) fn motherboard_temp(&self) -> Option<&'static str> {
+        // Keep temperature lookup separate from profile construction so the
+        // TUF board profile and fan-feature PRs can merge in either order.
+        // Match the reviewed model, chip and device together; temperature #2
+        // is not a generic motherboard sensor on every Nuvoton board.
+        match (self.chip, self.device) {
+            ("Nuvoton NCT6701D", "/lpc/nct6701d/0")
+                if self.models.contains(&"ASUS TX GAMING B860M WIFI") =>
+            {
+                Some("/lpc/nct6701d/0/temperature/2")
+            }
+            ("Nuvoton NCT6798D", "/lpc/nct6798d/0")
+                if self.models.contains(&"ASUS TUF GAMING B660M-PLUS WIFI D4") =>
+            {
+                Some("/lpc/nct6798d/0/temperature/2")
+            }
+            _ => None,
+        }
+    }
+
     pub fn fan_index(&self, c: &Channel) -> Option<usize> {
         if c.unit != "RPM" || c.chip != self.chip {
             return None;
@@ -70,6 +88,34 @@ impl FanProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn motherboard_temperature_requires_the_reviewed_model_chip_and_device() {
+        let tx = fan_profile("TX GAMING B860M WIFI").unwrap();
+        assert_eq!(tx.motherboard_temp(), Some("/lpc/nct6701d/0/temperature/2"));
+        // Exercise the companion TUF profile without adding its control
+        // permissions to this independent fan-feature branch.
+        let mut tuf = FanProfile {
+            models: &["ASUS TUF GAMING B660M-PLUS WIFI D4"],
+            chip: "Nuvoton NCT6798D",
+            device: "/lpc/nct6798d/0",
+            headers: &[],
+            controls: &[],
+            failed_vcore: None,
+        };
+        assert_eq!(
+            tuf.motherboard_temp(),
+            Some("/lpc/nct6798d/0/temperature/2")
+        );
+        tuf.models = &["Other board"];
+        assert_eq!(tuf.motherboard_temp(), None);
+        tuf.models = &["ASUS TUF GAMING B660M-PLUS WIFI D4"];
+        tuf.chip = "Nuvoton NCT6701D";
+        assert_eq!(tuf.motherboard_temp(), None);
+        tuf.chip = "Nuvoton NCT6798D";
+        tuf.device = "/lpc/nct6798d/1";
+        assert_eq!(tuf.motherboard_temp(), None);
+    }
+
     #[test]
     fn catalog_is_unambiguous_and_only_names_real_controls() {
         let mut names = std::collections::HashSet::new();

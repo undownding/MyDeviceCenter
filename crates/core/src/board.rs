@@ -117,7 +117,7 @@ impl Sensors {
     pub fn motherboard_temp_c(&self) -> Option<f32> {
         let valid = |v: f32| v.is_finite() && v > 0. && v < 120.;
         if let Some(profile) = fan_profile(&self.motherboard)
-            && let Some(id) = profile.motherboard_temp
+            && let Some(id) = profile.motherboard_temp()
             && let Some(c) = self
                 .channels
                 .iter()
@@ -637,6 +637,42 @@ mod tests {
         assert_eq!(policy.source.as_deref(), Some("CPU"));
         assert_eq!(decoded.sensors.unwrap().cpu_package_c, Some(51.));
         assert!(serde_json::from_str::<FanPolicy>("{}").is_err());
+    }
+
+    #[test]
+    fn motherboard_temperature_tracks_the_registered_board_profile() {
+        for (model, chip, device) in [
+            (
+                "ASUS TX GAMING B860M WIFI",
+                "Nuvoton NCT6701D",
+                "/lpc/nct6701d/0",
+            ),
+            (
+                "ASUS TUF GAMING B660M-PLUS WIFI D4",
+                "Nuvoton NCT6798D",
+                "/lpc/nct6798d/0",
+            ),
+        ] {
+            let raw = serde_json::json!({
+                "motherboard": model,
+                "elevated": true,
+                "cpu_package_c": 42.0,
+                "channels": [{
+                    "chip": chip, "id": format!("{device}/temperature/2"),
+                    "name": "Temperature #2", "unit": "C", "value": 28.0,
+                }],
+            });
+            let mut sample = parse_sensors(raw.to_string().as_bytes()).unwrap();
+            // The companion profile PR enables the TUF arm of this same test;
+            // a temperature mapping alone must not register an unknown board.
+            let expected = fan_profile(model).map(|_| 28.0);
+            assert_eq!(sample.motherboard_temp_c(), expected);
+            sample.channels[0].chip = "Other chip".into();
+            assert_eq!(sample.motherboard_temp_c(), None);
+            sample.channels[0].chip = chip.into();
+            sample.channels[0].unit = "V".into();
+            assert_eq!(sample.motherboard_temp_c(), None);
+        }
     }
 
     #[test]
