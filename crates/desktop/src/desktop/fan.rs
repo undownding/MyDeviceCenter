@@ -870,9 +870,12 @@ impl Desktop {
                     .child("反馈中断，已停止调节。"),
             );
         }
-        if f.can_undo() {
-            params = params.child(btn("撤销上一次修改", cx, |s| s.fan.undo()));
-        }
+        params = params.child(btn_enabled(
+            "撤销上一次修改",
+            f.can_undo(),
+            cx,
+            |s| s.fan.undo(),
+        ));
         if f.is_active() {
             params = params.child(btn("恢复主板自动控制", cx, |s| {
                 s.fan.release_by_user()
