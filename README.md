@@ -23,7 +23,8 @@
 | ASUS TX GAMING B860M WIFI | 显示六路风扇转速，五路可独立调速。`CPU Optional Fan` 只读。支持三个 ARGB 接针，可选择接针和每路灯珠数。 |
 | ASUS TUF GAMING B660M-PLUS WIFI D4 | 显示六路风扇转速，五路可独立调速。`CPU OPT Fan` 只读。 |
 | CHERRY MX 1.1 TKL（ANSI 87 键） | 支持整盘灯效、逐键配色、同步呼吸和往返变色。沿灯珠渐变和闪烁会跳过键盘。 |
-| 两条 XPG DDR5 `AX5U6400C3232G-DBROG` | 仅适配已验证的控制器和固件，需 x64 版 PawnIO 2.2.0。内存 RGB 默认不勾选，实机已验证两条内存的恒亮效果。 |
+| 两条 XPG DDR5 `AX5U6400C3232G-DBROG` | 仅适配已验证的控制器和固件，需 x64 版 PawnIO 2.2.0。服务只读验证成功后默认勾选，实机已验证两条内存的恒亮效果。 |
+| 两条 Crucial Ballistix DDR4 `BL16G32C16U4BL.16FE` | 适配本机 Intel `8086:7AA3` 和已验证的 Micron 固件，需 x64 版 PawnIO 2.2.0。支持识别重启后的共享灯控地址，并在应用灯效时分配空闲独立地址、重新验证两条设备后调色。 |
 
 ## 调节风扇
 

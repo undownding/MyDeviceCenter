@@ -1,6 +1,21 @@
 use super::*;
 use mdc_core::rgb::TKL_KEYS;
-use mdc_service::lighting::{CROSSFADE, Effect, GRADIENT, Targets, scale};
+use mdc_service::lighting::{CROSSFADE, DeviceStatus, Effect, GRADIENT, Targets, scale};
+
+fn device_status(status: DeviceStatus, fallback: &'static str) -> &'static str {
+    match status {
+        DeviceStatus::Unknown => fallback,
+        DeviceStatus::Pending => "正在验证",
+        DeviceStatus::Ready => "已连接",
+        DeviceStatus::Unavailable => "未连接",
+        DeviceStatus::Sent => "已发送",
+        DeviceStatus::Verified => "已验证",
+        DeviceStatus::Playing => "同步播放中",
+        DeviceStatus::Failed => "未完成",
+        DeviceStatus::Skipped => "本次已跳过",
+        DeviceStatus::Stopped => "已停止发送",
+    }
+}
 fn preview(effect: Effect, pos: f32, time: f32) -> u32 {
     if effect.mode == 5 {
         LINE
@@ -34,6 +49,9 @@ type Paint = [Option<u32>; TKL_KEYS];
 pub struct Lights {
     pub sync: [bool; 3],
     pub leds: u8,
+    selection_changed: [bool; 3],
+    connected: [bool; 3],
+    visible: [bool; 3],
     header: u8,
     shared: Effect,
     local: Effect,
@@ -45,8 +63,11 @@ pub struct Lights {
 impl Default for Lights {
     fn default() -> Self {
         Self {
-            sync: [true, true, false],
+            sync: [false; 3],
             leds: 20,
+            selection_changed: [false; 3],
+            connected: [false; 3],
+            visible: [true; 3],
             header: 0,
             shared: Effect::default(),
             local: Effect::default(),
@@ -58,6 +79,69 @@ impl Default for Lights {
     }
 }
 impl Lights {
+    pub fn update_device_selection(
+        &mut self,
+        page: Page,
+        inventory: Option<&Result<Vec<mdc_core::probe::HidInterface>, String>>,
+        states: [DeviceStatus; 3],
+    ) {
+        // Only the device-selection page may reconcile visibility and defaults.
+        // Pending/failed replies during Apply describe the operation, not a new
+        // selection: the effects page must keep its previews and request targets.
+        if page == Page::Sync {
+            self.refresh_devices(inventory, states);
+        }
+    }
+
+    fn refresh_devices(
+        &mut self,
+        inventory: Option<&Result<Vec<mdc_core::probe::HidInterface>, String>>,
+        states: [DeviceStatus; 3],
+    ) {
+        // Unknown/failed inventory is not proof of absence. Only hide CHERRY
+        // after a successful enumeration explicitly reports no target device.
+        if let Some(Ok(hid)) = inventory {
+            self.connected[0] = hid.iter().any(|h| h.vid_pid == "0B05:19AF");
+            self.connected[1] = hid.iter().any(|h| h.vid_pid == "046A:01BC");
+            self.visible[1] = self.connected[1];
+        }
+        for (i, state) in states.into_iter().enumerate() {
+            match state {
+                DeviceStatus::Ready
+                | DeviceStatus::Sent
+                | DeviceStatus::Verified
+                | DeviceStatus::Playing
+                | DeviceStatus::Stopped => self.connected[i] = true,
+                DeviceStatus::Unavailable | DeviceStatus::Failed => self.connected[i] = false,
+                DeviceStatus::Unknown | DeviceStatus::Pending if i == 2 => {
+                    self.connected[i] = false
+                }
+                _ => {}
+            }
+            // A later service reply can select newly verified memory, but must
+            // never undo a device choice the user already made on this page.
+            if !self.selection_changed[i] {
+                self.sync[i] = self.connected[i];
+            }
+            if !self.visible[i] {
+                self.sync[i] = false;
+            }
+        }
+    }
+
+    fn select_all(&mut self) {
+        let eligible = std::array::from_fn::<_, 3, _>(|i| self.visible[i] && self.connected[i]);
+        let all = (0..3).filter(|&i| eligible[i]).all(|i| self.sync[i]);
+        for (i, available) in eligible.into_iter().enumerate() {
+            if self.visible[i] {
+                self.selection_changed[i] = true;
+            }
+            self.sync[i] = available && !all;
+        }
+        if self.sync[1] {
+            self.per_key = false;
+        }
+    }
     fn keyboard(&self) -> Effect {
         if self.sync[1] {
             self.shared
@@ -66,6 +150,7 @@ impl Lights {
         }
     }
     fn detach(&mut self) {
+        self.selection_changed[1] = true;
         if self.sync[1] {
             self.local = self.shared;
             if self.local.mode == GRADIENT {
@@ -96,6 +181,7 @@ impl Lights {
         }
     }
     fn toggle(&mut self, i: usize) {
+        self.selection_changed[i] = true;
         self.sync[i] = !self.sync[i];
         if i == 1 && self.sync[i] {
             self.per_key = false
@@ -223,7 +309,9 @@ impl Desktop {
                 .child(tab("同步灯效", self.page == Page::Effects, cx, |s| {
                     s.page = Page::Effects
                 }))
-                .child(tab("CHERRY 键盘", false, cx, |s| s.page = Page::Keyboard)),
+                .when(self.lights.visible[1], |d| {
+                    d.child(tab("CHERRY 键盘", false, cx, |s| s.page = Page::Keyboard))
+                }),
         )
     }
     fn led(&self, device: usize, t: f32) -> Div {
@@ -233,7 +321,7 @@ impl Desktop {
             1 if e.keyboard_mode().is_none() => return strip.bg(rgb(LINE)),
             2 if !e.supports_memory() => return strip.bg(rgb(LINE)),
             0 if e.mode == GRADIENT => self.lights.leds as usize,
-            2 if e.mode == GRADIENT => self
+            2 if matches!(e.mode, 4 | GRADIENT) => self
                 .data
                 .system()
                 .and_then(|sys| sys.memory_rgb)
@@ -250,6 +338,10 @@ impl Desktop {
     pub fn sync(&self, w: f32, cx: &mut Context<Self>) -> Div {
         let l = &self.lights;
         let count = l.sync.iter().filter(|b| **b).count();
+        let total = l.visible.iter().filter(|b| **b).count();
+        let all = (0..3)
+            .filter(|&i| l.visible[i] && l.connected[i])
+            .all(|i| l.sync[i]);
         let mut cards = row().gap(px(16.));
         let memory = self.data.system().and_then(|sys| sys.memory_rgb);
         let models = [
@@ -269,12 +361,22 @@ impl Desktop {
             } else if self.data.system().is_none() {
                 "待检测"
             } else if memory.is_some() {
-                "待服务验证"
+                if self.data.service_running() {
+                    "待检测"
+                } else {
+                    "服务未运行"
+                }
             } else {
                 "未适配"
             },
         ];
+        let status = std::array::from_fn::<_, 3, _>(|i| {
+            device_status(self.data.lighting_devices[i], status[i])
+        });
         for i in 0..DEVICES.len() {
+            if !l.visible[i] {
+                continue;
+            }
             let checked = l.sync[i];
             cards = cards.child(
                 tap(("device", i), cx, move |s| s.lights.toggle(i))
@@ -323,19 +425,16 @@ impl Desktop {
                 row()
                     .justify_between()
                     .child(heading("选择同步设备"))
-                    .child(label(format!("已选 {count} / 3"), 14., MUTED)),
+                    .child(label(format!("已选 {count} / {total}"), 14., MUTED)),
             )
             .child(
                 row()
                     .justify_between()
                     .child(btn(
-                        if count == 3 { "取消全选" } else { "全选" },
+                        if all && count > 0 { "取消全选" } else { "全选" },
                         cx,
                         move |s| {
-                            s.lights.sync = [count != 3; 3];
-                            if count != 3 {
-                                s.lights.per_key = false;
-                            }
+                            s.lights.select_all();
                         },
                     ))
                     .child(link("设置同步灯效", cx, |s| s.page = Page::Effects)),
@@ -353,7 +452,7 @@ impl Desktop {
                     .gap(px(14.))
                     .child(icon("ram", 26., MUTED))
                     .child(label("内存 RGB", 15., TEXT))
-                    .child(label("支持恒亮、呼吸、双色渐变和关闭。服务会验证 SMBus 控制器和内存固件。", 13., MUTED)),
+                    .child(label("支持恒亮、呼吸、闪烁、彩色循环、彩虹、双色渐变和关闭。服务会验证 SMBus 控制器和内存固件。", 13., MUTED)),
             )
             .child(
                 row()
@@ -371,7 +470,7 @@ impl Desktop {
                     ))
                     .child(link("调整灯效", cx, |s| s.page = Page::Effects)),
             )
-            .child(
+            .when(l.visible[1], |d| d.child(
                 row()
                     .justify_between()
                     .bg(rgb(PANEL))
@@ -387,7 +486,7 @@ impl Desktop {
                         MUTED,
                     ))
                     .child(link("键盘设置", cx, |s| s.page = Page::Keyboard)),
-            )
+            ))
     }
 
     fn modes(&self, e: Effect, cx: &mut Context<Self>) -> Div {
@@ -599,19 +698,24 @@ impl Desktop {
                         }
                     },
                 ))
-                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
-                    if self.data.lighting_note.is_empty() {
-                        if (targets.strips || targets.memory) && self.data.lighting_busy() {
-                            "LightingService 正在运行，主板和内存将跳过。".to_owned()
-                        } else if targets.keyboard && e.keyboard_mode().is_none() {
-                            "CHERRY 不支持此灯效，应用时将跳过键盘。".to_owned()
+                .child(
+                    div()
+                        .w_full()
+                        .whitespace_normal()
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED))
+                        .child(if self.data.lighting_note.is_empty() {
+                            if (targets.strips || targets.memory) && self.data.lighting_busy() {
+                                "LightingService 正在运行，主板和内存将跳过。".to_owned()
+                            } else if targets.keyboard && e.keyboard_mode().is_none() {
+                                "CHERRY 不支持此灯效，应用时将跳过键盘。".to_owned()
+                            } else {
+                                "退出桌面后服务会继续播放动画。".to_owned()
+                            }
                         } else {
-                            "退出桌面后服务会继续播放动画。".to_owned()
-                        }
-                    } else {
-                        self.data.lighting_note.clone()
-                    },
-                ));
+                            self.data.lighting_note.clone()
+                        }),
+                );
         }
         panel
     }
@@ -911,16 +1015,122 @@ fn group_keys(names: &[&str]) -> Vec<usize> {
 mod tests {
     use super::*;
     #[test]
+    fn effects_keep_selected_devices_through_apply_and_service_replies() {
+        let inventory = Ok(vec![mdc_core::probe::HidInterface {
+            device: "Aura",
+            vid_pid: "0B05:19AF".into(),
+            usage_page: "0xFF72".into(),
+            usage: "0x00A1".into(),
+        }]);
+        let ready = [
+            DeviceStatus::Ready,
+            DeviceStatus::Unavailable,
+            DeviceStatus::Ready,
+        ];
+        let mut lights = Lights::default();
+        lights.update_device_selection(Page::Sync, Some(&inventory), ready);
+        assert_eq!(lights.sync, [true, false, true]);
+        let selection = lights.sync;
+        let visible = lights.visible;
+        let connected = lights.connected;
+        for state in [
+            DeviceStatus::Pending,
+            DeviceStatus::Unknown,
+            DeviceStatus::Failed,
+            DeviceStatus::Unavailable,
+            DeviceStatus::Skipped,
+            DeviceStatus::Verified,
+        ] {
+            // Even changed inventory cannot replace the previous page's choice.
+            lights.update_device_selection(Page::Effects, Some(&Ok(vec![])), [state; 3]);
+            assert_eq!(lights.sync, selection);
+            assert_eq!(lights.visible, visible);
+            assert_eq!(lights.connected, connected);
+        }
+        // Returning to device selection immediately uses the latest cached data.
+        lights.update_device_selection(
+            Page::Sync,
+            Some(&inventory),
+            [DeviceStatus::Unavailable; 3],
+        );
+        assert_eq!(lights.sync, [false; 3]);
+        lights.update_device_selection(Page::Sync, Some(&inventory), ready);
+        assert_eq!(lights.sync, selection);
+        lights.toggle(2);
+        lights.update_device_selection(Page::Effects, Some(&inventory), ready);
+        lights.update_device_selection(Page::Sync, Some(&inventory), ready);
+        assert_eq!(lights.sync, [true, false, false]);
+    }
+    #[test]
+    fn service_results_replace_inventory_labels_and_missing_keyboards_are_unselected() {
+        assert_eq!(
+            device_status(DeviceStatus::Verified, "待服务验证"),
+            "已验证"
+        );
+        assert_eq!(device_status(DeviceStatus::Failed, "已连接"), "未完成");
+        assert_eq!(
+            device_status(DeviceStatus::Unknown, "待服务验证"),
+            "待服务验证"
+        );
+        let inventory = Ok(vec![mdc_core::probe::HidInterface {
+            device: "Aura",
+            vid_pid: "0B05:19AF".into(),
+            usage_page: "0xFF72".into(),
+            usage: "0x00A1".into(),
+        }]);
+        let mut lights = Lights::default();
+        lights.refresh_devices(Some(&inventory), [DeviceStatus::Unknown; 3]);
+        assert_eq!(lights.sync, [true, false, false]);
+        assert_eq!(lights.visible, [true, false, true]);
+        let states = [
+            DeviceStatus::Ready,
+            DeviceStatus::Unavailable,
+            DeviceStatus::Ready,
+        ];
+        lights.toggle(0);
+        lights.refresh_devices(Some(&inventory), states);
+        assert_eq!(lights.sync, [false, false, true]);
+        lights.toggle(0);
+        lights.refresh_devices(Some(&inventory), states);
+        assert_eq!(lights.sync, [true, false, true]);
+        assert_eq!(device_status(states[2], "待检测"), "已连接");
+        lights.toggle(2);
+        lights.refresh_devices(Some(&inventory), states);
+        assert_eq!(lights.sync, [true, false, false]);
+        lights.select_all();
+        assert_eq!(lights.sync, [true, false, true]);
+        lights.select_all();
+        lights.refresh_devices(Some(&inventory), states);
+        assert_eq!(lights.sync, [false; 3]);
+    }
+    #[test]
     fn solid_default_has_no_animation_or_dimming() {
         let e = Effect::default();
         assert!(!e.animated());
         assert_eq!(e.hardware_color(0., 0.), 0xff4400);
         assert_eq!(e.hardware_color(1., 65.), 0xff4400);
-        assert_eq!(Lights::default().sync, [true, true, false]);
+        assert_eq!(Lights::default().sync, [false; 3]);
+    }
+
+    #[test]
+    fn unknown_detection_stays_visible_but_is_never_selected_by_default() {
+        let mut lights = Lights::default();
+        lights.refresh_devices(
+            Some(&Err("enumeration failed".into())),
+            [DeviceStatus::Unknown; 3],
+        );
+        assert_eq!(lights.visible, [true; 3]);
+        assert_eq!(lights.sync, [false; 3]);
+        lights.select_all();
+        assert_eq!(lights.sync, [false; 3]);
+        lights.refresh_devices(Some(&Ok(vec![])), [DeviceStatus::Unknown; 3]);
+        assert!(!lights.visible[1]);
+        assert!(!lights.sync[1]);
     }
     #[test]
     fn gradient_endpoints_are_independent_and_keyboard_edits_are_local() {
         let mut lights = Lights::default();
+        lights.sync[1] = true;
         lights.shared.mode = GRADIENT;
         lights.set_color(false, 0x112233);
         lights.edit_b = true;
@@ -968,6 +1178,7 @@ mod tests {
     #[test]
     fn custom_edits_do_not_overwrite_sync() {
         let mut lights = Lights::default();
+        lights.sync[1] = true;
         lights.shared.color = 0x123456;
         lights.detach();
         lights.paint(&[2]);

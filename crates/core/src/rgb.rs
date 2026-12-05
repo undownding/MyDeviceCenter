@@ -365,6 +365,7 @@ pub struct Board {
     dev: HidDevice,
     layout: Layout,
     direct: u8,
+    argb_ready: bool,
     _lease: Lease,
 }
 
@@ -406,6 +407,7 @@ impl Board {
             dev,
             layout,
             direct: 0,
+            argb_ready: false,
             _lease: lease,
         })
     }
@@ -413,41 +415,211 @@ impl Board {
         &self.layout
     }
 
-    /// Change the selected live zone only. No profile commit or shutdown writes.
-    pub fn show(&mut self, zone: Zone, colors: &[u32]) -> io::Result<()> {
-        let (mode_channel, direct_channel) = self.layout.channels(zone)?;
-        if colors.is_empty()
-            || colors.len() > 120
-            || (zone == Zone::Fixed && colors.len() != self.layout.fixed_leds as usize)
-        {
-            return Err(io::Error::other("灯珠数量与当前分区不匹配"));
-        }
+    /// Diagnostic native static output, to distinguish direct-mode failures
+    /// from an unresponsive header. Never commits a saved/shutdown profile.
+    pub fn show_static(&self, zone: Zone, color: u32) -> io::Result<()> {
         available()?;
-        if self.direct & (1 << direct_channel) == 0 {
-            let mut p = request(0x35);
-            p[2] = mode_channel;
-            p[5] = 0xff;
-            send(&self.dev, &p)?;
-            self.direct |= 1 << direct_channel;
-        }
-        for (idx, chunk) in colors.chunks(20).enumerate() {
-            let offset = idx * 20;
-            send(
-                &self.dev,
-                &frame(
-                    direct_channel,
-                    offset as u8,
-                    chunk,
-                    offset + chunk.len() == colors.len(),
-                ),
-            )?;
+        for packet in static_packets(&self.layout, zone, color)? {
+            send(&self.dev, &packet)?;
         }
         Ok(())
     }
+
+    /// Diagnostic ARGB effect command, separate from the mainboard 0x35 path.
+    pub fn show_argb_static(&self, header: u8, color: u32) -> io::Result<()> {
+        available()?;
+        let (channel, _) = self.layout.channels(Zone::Strip(header))?;
+        let mut p = request(0x3b);
+        p[2] = channel;
+        p[4] = 1;
+        p[5..8].copy_from_slice(&color.to_be_bytes()[1..]);
+        send(&self.dev, &p)
+    }
+
+    /// Change the selected live zone only. No profile commit or shutdown writes.
+    pub fn show(&mut self, zone: Zone, colors: &[u32]) -> io::Result<()> {
+        available()?;
+        write_board(
+            &self.layout,
+            zone,
+            colors,
+            &mut self.direct,
+            &mut self.argb_ready,
+            |p| send(&self.dev, p),
+        )
+    }
+}
+
+fn static_packets(layout: &Layout, zone: Zone, color: u32) -> io::Result<[[u8; 65]; 2]> {
+    let (channel, _) = layout.channels(zone)?;
+    let (start, count) = match zone {
+        Zone::Fixed => (0, layout.fixed_leds),
+        Zone::Strip(i) => (layout.fixed_leds + i, 1),
+    };
+    if count == 0 || start + count > 16 {
+        return Err(io::Error::other("原生恒亮颜色掩码超出范围"));
+    }
+    let mut mode = request(0x35);
+    mode[2] = channel;
+    mode[5] = 1;
+    let mask = (((1u32 << count) - 1) << start) as u16;
+    let mut pixels = request(0x36);
+    pixels[2..4].copy_from_slice(&mask.to_be_bytes());
+    for i in start..start + count {
+        let offset = 5 + i as usize * 3;
+        pixels[offset..offset + 3].copy_from_slice(&color.to_be_bytes()[1..]);
+    }
+    Ok([mode, pixels])
+}
+
+fn write_board(
+    layout: &Layout,
+    zone: Zone,
+    colors: &[u32],
+    direct: &mut u8,
+    argb_ready: &mut bool,
+    mut transmit: impl FnMut(&[u8; 65]) -> io::Result<()>,
+) -> io::Result<()> {
+    let (mode_channel, direct_channel) = layout.channels(zone)?;
+    if colors.is_empty()
+        || colors.len() > 120
+        || (zone == Zone::Fixed && colors.len() != layout.fixed_leds as usize)
+    {
+        return Err(io::Error::other("灯珠数量与当前分区不匹配"));
+    }
+    if matches!(zone, Zone::Strip(_)) && !*argb_ready {
+        // Aura mainboards need Gen1 addressing before direct ARGB frames.
+        // Keep Board::open read-only; initialize only on an explicit write.
+        let mut p = request(0x52);
+        p[2] = 0x53;
+        p[4] = 1;
+        transmit(&p)?;
+        *argb_ready = true;
+    }
+    if *direct & (1 << direct_channel) == 0 {
+        let mut p = request(0x35);
+        p[2] = mode_channel;
+        p[5] = 0xff;
+        transmit(&p)?;
+        *direct |= 1 << direct_channel;
+    }
+    for (idx, chunk) in colors.chunks(20).enumerate() {
+        let offset = idx * 20;
+        transmit(&frame(
+            direct_channel,
+            offset as u8,
+            chunk,
+            offset + chunk.len() == colors.len(),
+        ))?;
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn ar32_0304() -> Layout {
+        let mut fw = request(2);
+        fw[2..17].copy_from_slice(b"AULA3-AR32-0304");
+        let mut cfg = request(0x30);
+        cfg[6] = 3;
+        cfg[4 + 0x1b] = 4;
+        cfg[4 + 0x1d] = 2;
+        Layout::decode(fw, cfg).unwrap()
+    }
+
+    #[test]
+    fn argb_initializes_gen1_before_selected_channels_and_reuses_it() {
+        let layout = ar32_0304();
+        let (mut direct, mut ready) = (0, false);
+        let mut packets = Vec::new();
+        for i in 0..3 {
+            write_board(
+                &layout,
+                Zone::Strip(i),
+                &[0x00b8ff; 21],
+                &mut direct,
+                &mut ready,
+                |p| {
+                    packets.push(*p);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(&packets[0][..6], &[0xec, 0x52, 0x53, 0, 1, 0]);
+        assert_eq!(packets.iter().filter(|p| p[1] == 0x52).count(), 1);
+        for i in 0..3 {
+            let start = 1 + i * 3;
+            assert_eq!(&packets[start][..6], &[0xec, 0x35, i as u8, 0, 0, 0xff]);
+            assert_eq!(&packets[start + 1][..5], &[0xec, 0x40, i as u8, 0, 20]);
+            assert_eq!(
+                &packets[start + 2][..8],
+                &[0xec, 0x40, 0x80 | i as u8, 20, 1, 0, 0xb8, 0xff]
+            );
+        }
+        packets.clear();
+        write_board(
+            &layout,
+            Zone::Strip(1),
+            &[0; 20],
+            &mut direct,
+            &mut ready,
+            |p| {
+                packets.push(*p);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(&packets[0][..5], &[0xec, 0x40, 0x81, 0, 20]);
+    }
+
+    #[test]
+    fn failed_gen1_is_retried_and_invalid_zones_never_send() {
+        let layout = ar32_0304();
+        let (mut direct, mut ready) = (0, false);
+        assert!(
+            write_board(
+                &layout,
+                Zone::Strip(0),
+                &[1],
+                &mut direct,
+                &mut ready,
+                |_| Err(io::Error::other("disconnected"))
+            )
+            .is_err()
+        );
+        assert!(!ready);
+        assert_eq!(direct, 0);
+        for (zone, colors) in [
+            (Zone::Strip(3), vec![1]),
+            (Zone::Strip(0), vec![]),
+            (Zone::Fixed, vec![1]),
+        ] {
+            assert!(
+                write_board(&layout, zone, &colors, &mut direct, &mut ready, |_| panic!(
+                    "invalid request sent"
+                ))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn native_diagnostic_addresses_argb_after_fixed_zone_without_committing() {
+        let layout = ar32_0304();
+        for i in 0..3 {
+            let [mode, pixels] = static_packets(&layout, Zone::Strip(i), 0x00b8ff).unwrap();
+            assert_eq!(&mode[..6], &[0xec, 0x35, i, 0, 0, 1]);
+            assert_eq!(u16::from_be_bytes([pixels[2], pixels[3]]), 1 << (4 + i));
+            assert_eq!(
+                &pixels[5 + (4 + i as usize) * 3..8 + (4 + i as usize) * 3],
+                &[0, 0xb8, 0xff]
+            );
+            assert_eq!(pixels[1], 0x36);
+            assert_eq!(pixels[4], 0);
+        }
+    }
     #[test]
     fn same_usage_does_not_select_the_small_cherry_collection() {
         let desc = |id, count| {

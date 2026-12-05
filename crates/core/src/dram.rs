@@ -1,5 +1,6 @@
 //! Match inventory before loading a controller. Only a verified SMBus and
 //! protocol-specific discovery can produce a writable session.
+mod crucial;
 mod ene;
 mod profiles;
 mod smbus;
@@ -48,6 +49,12 @@ pub fn modules() -> impl Iterator<Item = &'static str> {
 }
 
 trait Protocol: Sync {
+    fn detect(&self, bus: &dyn Smbus, info: MemoryInfo, log: &mut dyn io::Write) -> io::Result<()> {
+        self.discover(bus, info, log).map(|_| ())
+    }
+    fn prepare(&self, _: &dyn Smbus, _: MemoryInfo, _: &mut dyn io::Write) -> io::Result<()> {
+        Ok(())
+    }
     fn discover(
         &self,
         bus: &dyn Smbus,
@@ -83,12 +90,8 @@ fn discover(
     bus: &dyn Smbus,
     log: &mut dyn io::Write,
 ) -> io::Result<Vec<u8>> {
+    verify_controller(profile, pci)?;
     let id = format!("{:04X}:{:04X}", pci as u16, pci >> 16);
-    if !profile.pci_ids.contains(&pci) {
-        return Err(io::Error::other(format!(
-            "SMBus 控制器 {id} 与目标配置不匹配"
-        )));
-    }
     writeln!(log, "{} PCI {id}", profile.controller.name)?;
     let devices = profile.protocol.discover(bus, profile.info, log)?;
     if devices.is_empty()
@@ -103,10 +106,22 @@ fn discover(
     Ok(devices)
 }
 
-fn connect(
+fn verify_controller(profile: &Profile, pci: u32) -> io::Result<()> {
+    if profile.pci_ids.contains(&pci) {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "SMBus 控制器 {:04X}:{:04X} 与目标配置不匹配",
+        pci as u16,
+        pci >> 16
+    )))
+}
+
+fn with_bus<T>(
     resolve: impl FnOnce(&str) -> io::Result<PathBuf>,
     log: &mut dyn io::Write,
-) -> io::Result<Memory> {
+    action: impl FnOnce(&'static Profile, u32, Box<dyn Smbus>, &mut dyn io::Write) -> io::Result<T>,
+) -> io::Result<T> {
     let profile = installed_profile()?;
     let controller = profile.controller;
     let path = resolve(controller.module)?;
@@ -115,12 +130,24 @@ fn connect(
     let (pci, bus) = (controller.open)(&path, controller)
         .map_err(|e| io::Error::other(format!("无法载入 {} 模块。{e}", controller.name)))?;
     rgb::available()?;
-    let devices = discover(profile, pci, &*bus, log)?;
-    Ok(Memory {
-        profile,
-        bus,
-        devices,
-        initialized: false,
+    // No protocol initialization is allowed before the PCI allowlist check.
+    verify_controller(profile, pci)?;
+    action(profile, pci, bus, log)
+}
+
+fn connect(
+    resolve: impl FnOnce(&str) -> io::Result<PathBuf>,
+    log: &mut dyn io::Write,
+) -> io::Result<Memory> {
+    with_bus(resolve, log, |profile, pci, bus, log| {
+        profile.protocol.prepare(&*bus, profile.info, log)?;
+        let devices = discover(profile, pci, &*bus, log)?;
+        Ok(Memory {
+            profile,
+            bus,
+            devices,
+            initialized: false,
+        })
     })
 }
 
@@ -134,6 +161,13 @@ pub struct Memory {
 impl Memory {
     pub fn open(resolve: impl FnOnce(&str) -> io::Result<PathBuf>) -> io::Result<Self> {
         connect(resolve, &mut io::sink())
+    }
+    /// Explicit control diagnostics, including boot-time address allocation.
+    pub fn open_with_log(
+        resolve: impl FnOnce(&str) -> io::Result<PathBuf>,
+        log: &mut impl io::Write,
+    ) -> io::Result<Self> {
+        connect(resolve, log)
     }
     pub fn info(&self) -> MemoryInfo {
         self.profile.info
@@ -156,12 +190,26 @@ impl Memory {
     }
 }
 
-/// Protocol discovery may select registers, but never changes colors or modes.
+/// Inspection may select registers, but never changes colors, modes or addresses.
 pub fn probe(
     resolve: impl FnOnce(&str) -> io::Result<PathBuf>,
     log: &mut impl io::Write,
 ) -> io::Result<()> {
-    connect(resolve, log).map(|_| ())
+    with_bus(resolve, log, |profile, pci, bus, log| {
+        writeln!(
+            log,
+            "{} PCI {:04X}:{:04X}",
+            profile.controller.name,
+            pci as u16,
+            pci >> 16
+        )?;
+        profile.protocol.detect(&*bus, profile.info, log)
+    })
+}
+
+/// Service inventory uses the same strictly read-only path as diagnostics.
+pub fn detect(resolve: impl FnOnce(&str) -> io::Result<PathBuf>) -> io::Result<()> {
+    probe(resolve, &mut io::sink())
 }
 
 #[cfg(test)]
@@ -180,6 +228,15 @@ mod tests {
     }
 
     struct NoAccess;
+    #[test]
+    fn ballistix_profile_is_isolated_from_xpg_and_other_controllers() {
+        let part = "BL16G32C16U4BL.16FE";
+        let p = profiles::select(&[part, part]).unwrap();
+        assert_eq!((p.info.count, p.info.leds), (2, 8));
+        assert!(preview(&[part]).is_none());
+        assert!(preview(&[part, "AX5U6400C3232G-DBROG"]).is_none());
+        assert!(discover(p, 0x7f23_8086, &NoAccess, &mut io::sink()).is_err());
+    }
     impl Smbus for NoAccess {
         fn read_byte(&self, _: u8, _: u8) -> io::Result<u8> {
             panic!("unexpected read")

@@ -215,6 +215,11 @@ impl Render for Desktop {
         if self.page != Page::Fan {
             self.fan.clear_history();
         }
+        self.lights.update_device_selection(
+            self.page,
+            self.data.probe.as_ref().map(|p| &p.hid_interfaces),
+            self.data.lighting_devices,
+        );
         let viewport = window.viewport_size();
         let inset = if viewport.width < px(1200.) { 24. } else { 32. };
         let w = f32::from(viewport.width) - self.rail_width() - 2. * inset;
