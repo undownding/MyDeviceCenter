@@ -30,6 +30,15 @@ fn absent(error: &io::Error) -> bool {
     error.raw_os_error() == Some(433)
 }
 
+// A previous attempt may have assigned both addresses but failed its final
+// check. A retry must not accept that same ambiguous bus state.
+fn require_shared_absent(bus: &dyn Smbus) -> io::Result<()> {
+    match bus.read_byte(SHARED, 0xa0) {
+        Err(e) if absent(&e) => Ok(()),
+        _ => Err(io::Error::other("共享地址仍有响应或无法确认，未发送颜色")),
+    }
+}
+
 fn identify(bus: &dyn Smbus, addr: u8) -> io::Result<String> {
     for i in 0..16 {
         let actual = bus.read_byte(addr, 0xa0 + i)?;
@@ -102,7 +111,7 @@ impl Protocol for Crucial {
     fn detect(&self, bus: &dyn Smbus, info: MemoryInfo, log: &mut dyn io::Write) -> io::Result<()> {
         let devices = scan(bus, log)?;
         if devices.len() == info.count {
-            return Ok(());
+            return require_shared_absent(bus);
         }
         if devices.len() > info.count {
             return check_count(&devices, info);
@@ -129,7 +138,7 @@ impl Protocol for Crucial {
     ) -> io::Result<()> {
         let devices = scan(bus, log)?;
         if devices.len() == info.count {
-            return Ok(());
+            return require_shared_absent(bus);
         }
         if devices.len() > info.count {
             return check_count(&devices, info);
@@ -199,12 +208,7 @@ impl Protocol for Crucial {
                 info.count
             )));
         }
-        match bus.read_byte(SHARED, 0xa0) {
-            Err(e) if absent(&e) => Ok(()),
-            _ => Err(io::Error::other(
-                "分配后共享地址仍有响应或无法确认，未发送颜色",
-            )),
-        }
+        require_shared_absent(bus)
     }
 
     fn discover(

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs, io,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -291,13 +292,18 @@ pub fn save_config(path: &Path, config: &FanConfig) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(&clean)?)?;
-    if fs::rename(&tmp, path).is_err() {
-        fs::write(path, serde_json::to_vec_pretty(&clean)?)?;
+    let data = serde_json::to_vec_pretty(&clean)?;
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    // The service must not truncate a pre-existing file or follow a temporary
+    // link. Replace the previous configuration only after a complete write.
+    let mut file = fs::File::create_new(&tmp)?;
+    let written = file.write_all(&data).and_then(|_| file.sync_all());
+    drop(file);
+    let result = written.and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -336,6 +342,15 @@ mod tests {
         cfg.sanitize();
         assert_eq!(loaded, cfg);
         assert_eq!(loaded.channels[0].duty, 100);
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        fs::write(&tmp, b"occupied").unwrap();
+        cfg.all_active = false;
+        assert!(save_config(&path, &cfg).is_err());
+        assert_eq!(fs::read(&tmp).unwrap(), b"occupied");
+        assert_eq!(load_config(&path).unwrap(), loaded);
+        fs::remove_file(tmp).unwrap();
+        save_config(&path, &cfg).unwrap();
+        assert_eq!(load_config(&path).unwrap(), cfg);
         let _ = fs::remove_dir_all(&dir);
     }
 

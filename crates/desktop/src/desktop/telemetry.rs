@@ -2,7 +2,7 @@ use super::*;
 use crate::service::Setup;
 use async_channel::Sender;
 use mdc_service::{
-    BoardReply, State,
+    BoardFrame, BoardReply, State,
     lighting::{Command, DeviceStatus, Effect, Status, Targets},
 };
 use std::sync::mpsc;
@@ -74,11 +74,7 @@ enum Event {
     Sample(Box<Snapshot>),
     Probe(Box<probe::Report>),
     Error(String),
-    Board(
-        Box<board::Report>,
-        Option<board::FanConfig>,
-        mpsc::SyncSender<BoardReply>,
-    ),
+    Board(Box<BoardFrame>, mpsc::SyncSender<BoardReply>),
     BoardBusy,
     Stopped(String),
     Service(std::io::Result<State>),
@@ -91,6 +87,7 @@ pub struct Telemetry {
     pub sample: Option<Box<Snapshot>>,
     pub probe: Option<Box<probe::Report>>,
     pub board: Option<Box<board::Report>>,
+    pub config_save_failed: bool,
     pub error: Option<String>,
     pub time: String,
     pub note: String,
@@ -249,14 +246,15 @@ impl Telemetry {
                                 d.probe = Some(p);
                             }
                             Event::Error(err) => d.error = Some(err),
-                            Event::Board(mut b, service_config, reply) => {
+                            Event::Board(mut frame, reply) => {
                                 if d.active.load(Ordering::Acquire) {
                                     d.waiting_for_board = false;
-                                    if let Ok(sensors) = &mut b.sensors {
+                                    if let Ok(sensors) = &mut frame.report.sensors {
                                         sensors.apply_fan_profile();
                                     }
-                                    d.board = Some(b);
-                                    ui.fan.sync_from_service(service_config, d.fan_headers());
+                                    d.board = Some(Box::new(frame.report));
+                                    d.config_save_failed = frame.config_save_failed;
+                                    ui.fan.sync_from_service(frame.config, d.fan_headers());
                                     let _ = reply.send(ui.fan.take_reply(d));
                                 }
                             }
@@ -359,6 +357,7 @@ impl Telemetry {
             sample: None,
             probe: None,
             board: None,
+            config_save_failed: false,
             error: None,
             time: "--:--:--".into(),
             note: String::new(),
@@ -468,15 +467,8 @@ impl Telemetry {
             .sensors()
             .and_then(|s| s.cpu_package_c)
             .filter(|&t| valid(t));
-        let gpu = self
-            .sensors()
-            .and_then(board::Sensors::gpu_temp_c)
-            .or_else(|| {
-                self.gpu()
-                    .and_then(|g| g.temperature_c)
-                    .map(|v| v as f32)
-                    .filter(|&t| valid(t))
-            });
+        // Show only the GPU readings available to the background fan controller.
+        let gpu = self.sensors().and_then(board::Sensors::gpu_temp_c);
         let board = self.sensors().and_then(board::Sensors::motherboard_temp_c);
         [cpu, gpu, board]
     }
@@ -549,7 +541,7 @@ impl Telemetry {
                 || {
                     mdc_service::monitor(&active, |frame| {
                         let (reply, rx) = mpsc::sync_channel(1);
-                        tx.send_blocking(Event::Board(Box::new(frame.report), frame.config, reply))
+                        tx.send_blocking(Event::Board(Box::new(frame), reply))
                             .ok()?;
                         rx.recv_timeout(Duration::from_secs(2)).ok()
                     })

@@ -33,7 +33,7 @@ TX GAMING B860M WIFI 和 TUF GAMING B660M-PLUS WIFI D4 的控制面板与调节�
 
 当前写入范围限于已适配主板对应的 Super I/O 芯片与上述控制索引。控制请求范围为 0% 至 100%，并尊重接口的最低值。CPU 包温达到 75 °C 时下限升至 75%，达到 85 °C 时请求全速。这些是本程序的保护阈值。
 
-服务在后台持有当前 `FanConfig` 并持久化到 `%ProgramData%\MyDeviceCenter\fans.json`（桌面端启动时只读加载，修改统一经命名管道交由服务落盘）。只要服务运行且配置处于启用状态，关闭桌面窗口不会释放风扇控制；点击 **恢复主板自动控制** 或停止/移除服务时，采集脚本会调用 LibreHardwareMonitor 的 [IControl.SetDefault](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/IControl.cs) 交回全部已接管风扇的控制权。进程被强制终止时无法保证清理代码执行。首次使用应在现场观察温度与转速，确认恢复自动控制有效。
+服务在后台持有当前 `FanConfig` 并持久化到 `%ProgramData%\MyDeviceCenter\fans.json`（桌面端启动时只读加载，修改统一经命名管道交由服务落盘）。只要服务运行且配置处于启用状态，关闭桌面窗口不会释放风扇控制；点击 **恢复主板自动控制** 或停止/移除服务时，采集脚本会调用 LibreHardwareMonitor 的 [IControl.SetDefault](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/IControl.cs) 交回全部已接管风扇的控制权。如果界面提示配置未保存，当前服务仍会执行恢复自动控制的请求，但下次启动可能重新加载旧配置。进程被强制终止时无法保证清理代码执行。首次使用应在现场观察温度与转速，确认恢复自动控制有效。
 
 ## 添加设备适配
 
@@ -121,7 +121,7 @@ TX GAMING B860M WIFI 和 TUF GAMING B660M-PLUS WIFI D4 的控制面板与调节�
    Get-Content "$log.out.log","$log.err.log","$log.exit.log" -Encoding UTF8
    ```
 
-   探测先核对 I801 的 PCI 标识，再检查匹配协议的灯控地址（XPG 为 `0x70–0x76`；Ballistix 为 `0x39–0x3C`、`0x20–0x23`，独立设备数量不足时只读检查共享地址 `0x27`）。签名全部匹配后才写寄存器指针来读取固件和必要配置。无颜色、模式、保存或地址变更指令，不访问 SPD。Ballistix 的退出码 0 可表示两条独立设备均已验证，也可表示型号、控制器及共享灯控均已匹配，后者日志明确提示“待应用灯效时分配独立地址”。诊断不会改变灯效或地址。独立设备额外打印模式寄存器原始值及三个颜色区；模式原始值不代表已解码的当前模式。
+   探测先核对 I801 的 PCI 标识，再检查匹配协议的灯控地址（XPG 为 `0x70–0x76`；Ballistix 为 `0x39–0x3C`、`0x20–0x23`，并只读检查共享地址 `0x27`）。签名全部匹配后才写寄存器指针来读取固件和必要配置。无颜色、模式、保存或地址变更指令，不访问 SPD。Ballistix 的退出码 0 可表示两条独立设备均已验证且共享地址无响应，也可表示型号、控制器及共享灯控均已匹配，后者日志明确提示“待应用灯效时分配独立地址”。诊断不会改变灯效或地址。独立设备额外打印模式寄存器原始值及三个颜色区；模式原始值不代表已解码的当前模式。
 
 2. **独立试色需要 UAC。** 仅在确认允许更改灯效并保留测试色时，从仓库根目录执行 `.\target\debug\examples\rgb_test.exe --solid memory 00B8FF`。该命令只操作内存。回读成功后仍需目视确认。安装或更新 MyDeviceCenter 服务也需要 UAC，已安装新版服务后前台调色无需提权。
 3. **冲突排查。** 若 LightingService 正在运行，临时停止和恢复它可能需要 UAC。若所有地址均失败，检查日志中的驱动错误和总线占用。XPG 仍不执行 [OpenRGB ENE 探测流程](https://github.com/CalcProgrammer1/OpenRGB/blob/7c0a47cd1f5826359fd044a15f469866e75d5024/Controllers/ENESMBusController/ENESMBusControllerDetect.cpp#L145-L205)中的共享地址重映射；Ballistix 仅按上述已验证 Micron 流程在应用灯效时分配地址。

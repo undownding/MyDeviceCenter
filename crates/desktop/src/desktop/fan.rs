@@ -842,7 +842,13 @@ impl Desktop {
                     .child("此通道缺少有效反馈或控制接口，仅可预览。"),
             );
         }
-        if f.is_active() {
+        if self.data.config_save_failed {
+            params = params.child(
+                div()
+                    .text_color(rgb(0xffbf69))
+                    .child("风扇配置未保存，服务重启后可能恢复旧设置。"),
+            );
+        } else if f.is_active() {
             let name = self.data.fan_label(f.selected);
             let ack = self
                 .data

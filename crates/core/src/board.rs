@@ -115,25 +115,14 @@ impl Sensors {
     }
 
     pub fn motherboard_temp_c(&self) -> Option<f32> {
-        let valid = |v: f32| v.is_finite() && v > 0. && v < 120.;
-        if let Some(profile) = fan_profile(&self.motherboard)
-            && let Some(id) = profile.motherboard_temp()
-            && let Some(c) = self
-                .channels
-                .iter()
-                .find(|c| c.chip == profile.chip && c.id == id && c.unit == "C" && valid(c.value))
-        {
-            return Some(c.value);
-        }
-        self.channels
+        let profile = fan_profile(&self.motherboard)?;
+        let id = profile.motherboard_temp()?;
+        let mut matches = self
+            .channels
             .iter()
-            .find(|c| {
-                c.unit == "C"
-                    && !c.id.starts_with("/gpu-")
-                    && matches!(c.name.as_str(), "Motherboard" | "System")
-                    && valid(c.value)
-            })
-            .map(|c| c.value)
+            .filter(|c| c.chip == profile.chip && c.id == id && c.unit == "C");
+        let t = matches.next()?.value;
+        (matches.next().is_none() && t.is_finite() && t > 0. && t < 120.).then_some(t)
     }
 
     pub fn gpu_temp_c(&self) -> Option<f32> {
@@ -741,10 +730,15 @@ mod tests {
                 }],
             });
             let mut sample = parse_sensors(raw.to_string().as_bytes()).unwrap();
-            // The companion profile PR enables the TUF arm of this same test;
-            // a temperature mapping alone must not register an unknown board.
-            let expected = fan_profile(model).map(|_| 28.0);
-            assert_eq!(sample.motherboard_temp_c(), expected);
+            assert_eq!(sample.motherboard_temp_c(), Some(28.0));
+            sample.channels[0].name = "System".into();
+            sample.channels.push(sample.channels[0].clone());
+            assert_eq!(sample.motherboard_temp_c(), None);
+            sample.channels.pop();
+            sample.channels[0].id = format!("{device}/temperature/1");
+            assert_eq!(sample.motherboard_temp_c(), None);
+            sample.channels[0].id = format!("{device}/temperature/2");
+            sample.channels[0].name = "Motherboard".into();
             sample.channels[0].chip = "Other chip".into();
             assert_eq!(sample.motherboard_temp_c(), None);
             sample.channels[0].chip = chip.into();

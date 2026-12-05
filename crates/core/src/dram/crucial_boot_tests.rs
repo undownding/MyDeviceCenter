@@ -178,6 +178,10 @@ fn failed_allocation_and_extra_shared_devices_never_produce_a_writable_pair() {
     bus.state.borrow_mut().remaining = 3;
     assert!(Crucial.prepare(&bus, INFO, &mut io::sink()).is_err());
     assert_eq!(bus.state.borrow().remaining, 1);
+    let writes = bus.state.borrow().writes.len();
+    assert!(Crucial.prepare(&bus, INFO, &mut io::sink()).is_err());
+    assert!(Crucial.detect(&bus, INFO, &mut io::sink()).is_err());
+    assert_eq!(bus.state.borrow().writes.len(), writes);
 }
 
 #[test]

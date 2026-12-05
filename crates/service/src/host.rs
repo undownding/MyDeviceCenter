@@ -64,7 +64,7 @@ fn entry(_: Vec<OsString>) {
 
 struct HubState {
     config: FanConfig,
-    config_persisted: bool,
+    config_save_failed: bool,
     config_seq: u64,
     seq: u64,
     latest: Option<Result<Report, String>>,
@@ -77,17 +77,13 @@ struct BoardHub {
 }
 
 impl BoardHub {
-    fn load() -> Self {
-        let loaded = board::service_config_path().and_then(|p| board::load_config(&p));
-        let (config, config_persisted, config_seq) = match loaded {
-            Some(cfg) => (cfg, true, 1),
-            None => (FanConfig::default(), false, 0),
-        };
+    fn load(path: Option<&std::path::Path>) -> Self {
+        let loaded = path.and_then(board::load_config);
         Self {
             state: Mutex::new(HubState {
-                config,
-                config_persisted,
-                config_seq,
+                config_seq: u64::from(loaded.is_some()),
+                config: loaded.unwrap_or_default(),
+                config_save_failed: false,
                 seq: 0,
                 latest: None,
                 client_connected: false,
@@ -96,14 +92,13 @@ impl BoardHub {
         }
     }
 
-    fn set_config(&self, mut cfg: FanConfig) -> u64 {
+    fn set_config(&self, mut cfg: FanConfig, path: Option<&std::path::Path>) -> u64 {
         cfg.sanitize();
-        if let Some(path) = board::service_config_path() {
-            let _ = board::save_config(&path, &cfg);
-        }
+        let saved = path.is_some_and(|p| board::save_config(p, &cfg).is_ok());
         let mut st = self.state.lock().unwrap();
+        // Always honor a request to release control, even if the disk is full.
         st.config = cfg;
-        st.config_persisted = true;
+        st.config_save_failed = !saved;
         st.config_seq += 1;
         let seq = st.config_seq;
         self.changed.notify_all();
@@ -204,7 +199,7 @@ fn sleep_while_running(total: Duration) {
 fn serve(ready: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let mut board = Pipe::create(BOARD)?;
     let mut lights = Pipe::create(LIGHTS)?;
-    let hub = BoardHub::load();
+    let hub = BoardHub::load(board::service_config_path().as_deref());
     ready()?;
     thread::scope(|scope| {
         // The fan controller runs in the service whenever a client is connected
@@ -232,14 +227,15 @@ fn serve(ready: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
 }
 
 fn monitor_session(peer: &mut Pipe, hub: &BoardHub) -> io::Result<()> {
-    let _guard = ClientGuard::acquire(hub);
     crate::serve_monitor(peer, &RUNNING, |publish| {
-        let mut last_seq = 0u64;
+        // A previous session may have left a stale sample or collector error.
+        let mut last_seq = hub.state.lock().unwrap().seq;
+        let _guard = ClientGuard::acquire(hub);
         let mut sent_config_seq = 0u64;
         let mut first = true;
         while RUNNING.load(Ordering::Acquire) {
             let deadline = Instant::now() + Duration::from_secs(20);
-            let (seq, item, config, config_seq) = {
+            let (seq, item, config, config_seq, config_save_failed) = {
                 let mut st = hub.state.lock().unwrap();
                 while RUNNING.load(Ordering::Acquire) && st.seq == last_seq {
                     if Instant::now() >= deadline {
@@ -258,21 +254,51 @@ fn monitor_session(peer: &mut Pipe, hub: &BoardHub) -> io::Result<()> {
                     .latest
                     .clone()
                     .ok_or_else(|| io::Error::other("主板采集尚未就绪"))?;
-                let config = (st.config_persisted && (first || sent_config_seq != st.config_seq))
-                    .then(|| st.config.clone());
-                (st.seq, item, config, st.config_seq)
+                let config = (first || sent_config_seq != st.config_seq).then(|| st.config.clone());
+                (st.seq, item, config, st.config_seq, st.config_save_failed)
             };
             last_seq = seq;
             first = false;
             sent_config_seq = config_seq;
             let report = item.map_err(io::Error::other)?;
-            let Some(reply) = publish(BoardFrame { report, config }) else {
+            let Some(reply) = publish(BoardFrame {
+                report,
+                config,
+                config_save_failed,
+            }) else {
                 break;
             };
             if let BoardReply::SetConfig(cfg) = reply {
-                sent_config_seq = hub.set_config(cfg);
+                sent_config_seq = hub.set_config(cfg, board::service_config_path().as_deref());
             }
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_save_still_releases_fans_and_warns_until_saved() {
+        let path = std::env::temp_dir().join(format!("mdc-hub-{}.json", std::process::id()));
+        let hub = BoardHub::load(None);
+        hub.set_config(
+            FanConfig {
+                all_active: true,
+                ..Default::default()
+            },
+            Some(&path),
+        );
+        let restarted = BoardHub::load(Some(&path));
+        assert!(restarted.should_collect());
+        restarted.set_config(FanConfig::default(), None);
+        assert!(!restarted.should_collect());
+        assert!(restarted.state.lock().unwrap().config_save_failed);
+        restarted.set_config(FanConfig::default(), Some(&path));
+        assert!(!restarted.state.lock().unwrap().config_save_failed);
+        assert!(!BoardHub::load(Some(&path)).should_collect());
+        std::fs::remove_file(path).unwrap();
+    }
 }

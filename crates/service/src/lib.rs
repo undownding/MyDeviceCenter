@@ -32,6 +32,8 @@ pub const LIGHTS: &str = r"\\.\pipe\MyDeviceCenter.Lights.v1";
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BoardFrame {
     pub report: Report,
+    #[serde(default)]
+    pub config_save_failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<FanConfig>,
 }
@@ -202,11 +204,13 @@ mod tests {
                         sessions += 1;
                         let frame = BoardFrame {
                             report: sample(),
+                            config_save_failed: false,
                             config: None,
                         };
                         assert_eq!(publish(frame), Some(BoardReply::Keep));
                         let frame2 = BoardFrame {
                             report: sample(),
+                            config_save_failed: true,
                             config: None,
                         };
                         assert_eq!(publish(frame2), None);
@@ -232,6 +236,7 @@ mod tests {
                 &AtomicBool::new(true),
                 |frame| {
                     assert_eq!(serde_json::to_value(frame.report).unwrap(), expected);
+                    assert_eq!(frame.config_save_failed, count == 1);
                     count += 1;
                     (count < 2).then_some(BoardReply::Keep)
                 },
