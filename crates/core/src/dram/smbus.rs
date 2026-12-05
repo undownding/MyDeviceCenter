@@ -35,6 +35,12 @@ fn checked(path: &Path, expected: &str) -> io::Result<Vec<u8>> {
 }
 
 fn status(hr: i32) -> io::Result<()> {
+    // PawnIO reports an unacknowledged slave as HRESULT_FROM_WIN32(433).
+    // Preserve this specific error so address allocation never mistakes a
+    // timeout, access denial or arbitrary transfer failure for a free address.
+    if hr as u32 == 0x800701b1 {
+        return Err(io::Error::from_raw_os_error(433));
+    }
     if hr < 0 {
         Err(io::Error::other(format!("PawnIO 0x{hr:08X}")))
     } else {

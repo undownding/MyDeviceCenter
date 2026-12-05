@@ -73,7 +73,7 @@ impl Effect {
     }
 
     pub fn supports_memory(self) -> bool {
-        matches!(self.mode, 0 | 1 | 5 | GRADIENT | CROSSFADE)
+        matches!(self.mode, 0..=CROSSFADE)
     }
 
     // Static gradients include both endpoints. The looping rainbow excludes

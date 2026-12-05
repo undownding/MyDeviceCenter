@@ -233,7 +233,7 @@ impl Desktop {
             1 if e.keyboard_mode().is_none() => return strip.bg(rgb(LINE)),
             2 if !e.supports_memory() => return strip.bg(rgb(LINE)),
             0 if e.mode == GRADIENT => self.lights.leds as usize,
-            2 if e.mode == GRADIENT => self
+            2 if matches!(e.mode, 4 | GRADIENT) => self
                 .data
                 .system()
                 .and_then(|sys| sys.memory_rgb)
@@ -353,7 +353,7 @@ impl Desktop {
                     .gap(px(14.))
                     .child(icon("ram", 26., MUTED))
                     .child(label("内存 RGB", 15., TEXT))
-                    .child(label("支持恒亮、呼吸、双色渐变和关闭。服务会验证 SMBus 控制器和内存固件。", 13., MUTED)),
+                    .child(label("支持恒亮、呼吸、闪烁、彩色循环、彩虹、双色渐变和关闭。服务会验证 SMBus 控制器和内存固件。", 13., MUTED)),
             )
             .child(
                 row()

@@ -27,7 +27,7 @@ fn show(board: &mut Board, targets: Targets, pixels: &[u32]) -> io::Result<()> {
     Ok(())
 }
 
-type SendFrame = Box<dyn FnMut(&[u32]) -> io::Result<()>>;
+type SendFrame = Box<dyn FnMut(&[u32], f32) -> io::Result<()>>;
 struct Output {
     name: String,
     send: SendFrame,
@@ -48,13 +48,14 @@ fn send_frame(
     outputs: &mut Vec<Output>,
     notes: &mut Vec<String>,
     pixels: &[u32],
+    phase: f32,
     active: &AtomicBool,
 ) {
     outputs.retain_mut(|output| {
         if !active.load(Ordering::Acquire) {
             return true;
         }
-        if let Err(e) = (output.send)(pixels) {
+        if let Err(e) = (output.send)(pixels, phase) {
             notes.push(format!("{} 未完成。{e}", output.name));
             return false;
         }
@@ -89,7 +90,7 @@ fn play(
             }
         }
         let count = outputs.len();
-        send_frame(&mut outputs, &mut notes, &pixels, active);
+        send_frame(&mut outputs, &mut notes, &pixels, phase, active);
         if !active.load(Ordering::Acquire) {
             break;
         }
@@ -111,6 +112,9 @@ fn play(
                 "{devices} 正在播放{}",
                 match effect.mode {
                     1 => "呼吸",
+                    2 => "闪烁",
+                    3 => "彩色循环",
+                    4 => "彩虹",
                     CROSSFADE => "双色渐变",
                     _ => "",
                 }
@@ -126,11 +130,11 @@ fn play(
     notes.join(" · ")
 }
 
-fn memory_frame(effect: Effect, leds: usize) -> Vec<dram::Color> {
+fn memory_frame(effect: Effect, leds: usize, phase: f32) -> Vec<dram::Color> {
     (0..leds)
         .map(|i| {
             let pos = effect.led_position(i, leds);
-            let [_, r, g, b] = effect.hardware_color(pos, 0.).to_be_bytes();
+            let [_, r, g, b] = effect.color_at_phase(pos, phase).to_be_bytes();
             dram::Color([r, g, b])
         })
         .collect()
@@ -144,7 +148,7 @@ fn run(targets: Targets, effect: Effect, active: &AtomicBool, live: impl FnMut(S
             match Keyboard::open() {
                 Ok(keyboard) => outputs.push(Output {
                     name: "CHERRY".into(),
-                    send: Box::new(move |pixels| keyboard.show(pixels[0])),
+                    send: Box::new(move |pixels, _| keyboard.show(pixels[0])),
                 }),
                 Err(e) => notes.push(format!("CHERRY 未确认。{e}")),
             }
@@ -167,7 +171,7 @@ fn run(targets: Targets, effect: Effect, active: &AtomicBool, live: impl FnMut(S
                 } else {
                     format!("ARGB {}", targets.header)
                 },
-                send: Box::new(move |pixels| show(&mut board, targets, pixels)),
+                send: Box::new(move |pixels, _| show(&mut board, targets, pixels)),
             }),
             Err(e) => notes.push(format!("ARGB 未完成。{e}")),
         }
@@ -183,13 +187,14 @@ fn run(targets: Targets, effect: Effect, active: &AtomicBool, live: impl FnMut(S
                     if effect.animated() {
                         outputs.push(Output {
                             name,
-                            send: Box::new(move |pixels| {
-                                let [_, r, g, b] = pixels[0].to_be_bytes();
-                                memory.show(dram::Color([r, g, b]))
+                            send: Box::new(move |_, phase| {
+                                // Use the shared clock but the DIMM's own LED count:
+                                // ARGB length must not collapse or stretch its rainbow.
+                                memory.show_frame(&memory_frame(effect, info.leds as usize, phase))
                             }),
                         });
                     } else {
-                        let frame = memory_frame(effect, info.leds as usize);
+                        let frame = memory_frame(effect, info.leds as usize, 0.);
                         notes.push(match memory.show_frame(&frame) {
                             Ok(()) => format!("{name}颜色回读一致"),
                             Err(e) => format!("内存未确认。{e}"),
@@ -326,7 +331,7 @@ mod tests {
         for leds in [1, 2, 3, 21, 120] {
             let out = Output {
                 name: "ARGB".into(),
-                send: Box::new(move |pixels| {
+                send: Box::new(move |pixels, _| {
                     assert_eq!(pixels.len(), leds as usize);
                     assert_eq!(pixels[0], 0xff0000);
                     if leds > 1 {
@@ -350,14 +355,14 @@ mod tests {
             assert_eq!(status, "ARGB 已发送");
         }
         for leds in [1, 3, 8, 12, 16] {
-            let frame = memory_frame(effect, leds);
+            let frame = memory_frame(effect, leds, 0.);
             assert_eq!(frame.len(), leds);
             assert_eq!(frame[0], dram::Color([255, 0, 0]));
             if leds > 1 {
                 assert_eq!(frame[leds - 1], dram::Color([0, 0, 255]));
             }
         }
-        let frame = memory_frame(effect, 8);
+        let frame = memory_frame(effect, 8, 0.);
         assert_eq!(frame[0], dram::Color([255, 0, 0]));
         assert_eq!(frame[1], dram::Color([219, 0, 36]));
         assert_eq!(frame[7], dram::Color([0, 0, 255]));
@@ -462,7 +467,7 @@ mod tests {
                 let active = active.clone();
                 Output {
                     name: name.into(),
-                    send: Box::new(move |pixels| {
+                    send: Box::new(move |pixels, _| {
                         assert_eq!(pixels, &[pixels[0]; 20]);
                         let mut frames = frames.borrow_mut();
                         frames[i].push(pixels[0]);
@@ -497,7 +502,7 @@ mod tests {
     fn breathing_without_strips_uses_one_color_and_stops_on_last_error() {
         let output = Output {
             name: "内存".into(),
-            send: Box::new(|pixels| {
+            send: Box::new(|pixels, _| {
                 assert_eq!(pixels, &[0xff4400]);
                 Err(io::Error::other("回读失败"))
             }),
@@ -515,11 +520,57 @@ mod tests {
             |_| panic!(),
         );
         assert!(result.contains("回读失败"));
-        for mode in 0..=5 {
-            assert_eq!(
-                Effect { mode, ..effect }.supports_memory(),
-                matches!(mode, 0 | 1 | 5)
-            );
+        assert!(!Effect { mode: 8, ..effect }.supports_memory());
+    }
+
+    #[test]
+    fn memory_animations_follow_shared_phase_with_their_own_led_count() {
+        use std::{cell::RefCell, rc::Rc};
+        for mode in [2, 3, 4] {
+            let effect = Effect {
+                mode,
+                speed: 100,
+                brightness: 50,
+                ..Effect::default()
+            };
+            assert!(effect.supports_memory() && effect.animated());
+            // The memory-only case must animate even without any ARGB LEDs.
+            let active = Arc::new(AtomicBool::new(true));
+            let frames = Rc::new(RefCell::new(Vec::new()));
+            let capture = frames.clone();
+            let stop = active.clone();
+            let output = Output {
+                name: "内存".into(),
+                send: Box::new(move |pixels, phase| {
+                    let frame = memory_frame(effect, 8, phase);
+                    assert_eq!(frame.len(), 8);
+                    let [_, r, g, b] = pixels[0].to_be_bytes();
+                    assert_eq!(frame[0], dram::Color([r, g, b]));
+                    for (i, color) in frame.iter().enumerate() {
+                        let secs = phase * effect.period_ms() as f32 / 1000.;
+                        let [_, r, g, b] = effect.hardware_color(i as f32 / 8., secs).to_be_bytes();
+                        assert_eq!(*color, dram::Color([r, g, b]));
+                    }
+                    let mut frames = capture.borrow_mut();
+                    frames.push(frame);
+                    if frames.len() == 5 {
+                        stop.store(false, Ordering::Release);
+                    }
+                    Ok(())
+                }),
+            };
+            play(vec![output], vec![], effect, 0, &active, |_| {});
+            let frames = frames.borrow();
+            assert!(frames.windows(2).any(|pair| pair[0] != pair[1]));
+            if mode == 4 {
+                assert!(frames[0].windows(2).all(|pair| pair[0] != pair[1]));
+            } else {
+                assert!(
+                    frames
+                        .iter()
+                        .all(|frame| frame.iter().all(|c| *c == frame[0]))
+                );
+            }
         }
     }
 

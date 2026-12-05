@@ -43,7 +43,10 @@ fn main() -> std::io::Result<()> {
                         board.show(rgb::Zone::Strip(i), &[value; 120])?;
                     }
                 }
-                "memory" => mdc_core::dram::Memory::open(module)?.show(color)?,
+                "memory" => {
+                    mdc_core::dram::Memory::open_with_log(module, &mut std::io::stdout().lock())?
+                        .show(color)?
+                }
                 _ => return Err(std::io::Error::other("Expected keyboard, argb or memory")),
             }
             println!("{target} #{} sent", color.hex());
