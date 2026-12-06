@@ -17,6 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             .apply(Targets {
                 keyboard: false,
+                logitech: false,
                 memory: true,
                 strips: true,
                 header: 0,

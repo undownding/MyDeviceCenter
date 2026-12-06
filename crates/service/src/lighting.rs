@@ -1,3 +1,7 @@
+use mdc_core::rgb::{
+    KeyboardSettings, TKL_KEYS,
+    logitech::{HardwareState, PRO_X_RAPID_KEYS, PRO_X_RAPID_LAYOUT},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -8,10 +12,16 @@ use std::{
 pub const GRADIENT: usize = 6;
 pub const CROSSFADE: usize = 7;
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Targets {
     pub keyboard: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub logitech: bool,
     pub memory: bool,
     pub strips: bool,
     /// Zero selects all headers advertised by the firmware.
@@ -21,7 +31,7 @@ pub struct Targets {
 
 impl Targets {
     pub fn any(self) -> bool {
-        self.keyboard || self.memory || self.strips
+        self.keyboard || self.logitech || self.memory || self.strips
     }
 }
 
@@ -97,6 +107,18 @@ impl Effect {
         matches!(self.mode, 0..=CROSSFADE)
     }
 
+    pub fn supports_logitech(self) -> bool {
+        matches!(self.mode, 0..=CROSSFADE)
+    }
+
+    pub fn logitech_frame(self, phase: f32) -> [u32; PRO_X_RAPID_KEYS] {
+        if matches!(self.mode, 4 | GRADIENT) {
+            std::array::from_fn(|i| self.color_at_phase(PRO_X_RAPID_LAYOUT[i].x_norm(), phase))
+        } else {
+            [self.color_at_phase(0., phase); PRO_X_RAPID_KEYS]
+        }
+    }
+
     // Static gradients include both endpoints. The looping rainbow excludes
     // the repeated endpoint so adjacent LEDs remain evenly spaced.
     pub fn led_position(self, index: usize, count: usize) -> f32 {
@@ -170,6 +192,73 @@ pub fn hsv(h: f32, s: f32, v: f32) -> u32 {
     let channel = |a: f32| ((a + v - c) * 255.).round().clamp(0., 255.) as u32;
     channel(r) << 16 | channel(g) << 8 | channel(b)
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LogitechConfig {
+    Effect(Effect),
+    PerKey {
+        paint: Vec<Option<u32>>,
+        brightness: u8,
+    },
+}
+
+impl LogitechConfig {
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Effect(e) => Self::Effect(e.normalized()),
+            Self::PerKey { paint, brightness } => Self::PerKey { paint, brightness },
+        }
+    }
+
+    pub fn per_key_colors(
+        paint: &[Option<u32>],
+        brightness: u8,
+    ) -> io::Result<[u32; PRO_X_RAPID_KEYS]> {
+        if paint.len() != PRO_X_RAPID_KEYS
+            || brightness > 100
+            || paint.iter().flatten().any(|&c| c > 0xffffff)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let factor = brightness as f32 / 100.;
+        Ok(std::array::from_fn(|i| {
+            paint[i].map_or(0, |c| scale(c, factor))
+        }))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum CherryConfig {
+    Effect(Effect),
+    PerKey {
+        paint: Vec<Option<u32>>,
+        brightness: u8,
+    },
+}
+
+impl CherryConfig {
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Effect(e) => Self::Effect(e.normalized()),
+            Self::PerKey { paint, brightness } => Self::PerKey { paint, brightness },
+        }
+    }
+
+    pub fn per_key_colors(paint: &[Option<u32>], brightness: u8) -> io::Result<[u32; TKL_KEYS]> {
+        if paint.len() != TKL_KEYS
+            || brightness > 100
+            || paint.iter().flatten().any(|&c| c > 0xffffff)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let factor = brightness as f32 / 100.;
+        Ok(std::array::from_fn(|i| {
+            paint[i].map_or(0, |c| scale(c, factor))
+        }))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Command {
     Status,
@@ -182,6 +271,22 @@ pub enum Command {
     /// One complete ANSI TKL canvas in desktop order. No device offsets on the wire.
     PerKey(Vec<u32>),
     Stop,
+    /// Independent CHERRY MX 1.1 TKL lighting (whole-board effect or 87-key canvas).
+    /// Runs in its own channel without disturbing synced devices and records UI draft in cherry-keyboard.json.
+    CherryApply(CherryConfig),
+    /// Stop independent CHERRY playback without affecting synced devices.
+    CherryStop,
+    /// Read-only refresh of CHERRY hardware lighting settings (0x05 config + off flag).
+    CherryRefresh,
+    /// Independent Logitech PRO X TKL RAPID lighting (whole-board effect or 92-key canvas).
+    /// Persists separately to logitech-keyboard.json without disturbing sync playback.
+    LogitechApply(LogitechConfig),
+    /// Stop independent Logitech PRO X TKL RAPID playback without affecting synced devices.
+    LogitechStop,
+    /// Release Logitech SW control back to onboard profile and clear its saved standalone config.
+    LogitechRelease,
+    /// Read-only refresh of Logitech hardware lighting state (0x8071 SW control + 0x8040 brightness).
+    LogitechRefresh,
 }
 
 /// In card order: motherboard ARGB, keyboard, memory. These are service results,
@@ -208,12 +313,8 @@ pub struct LightingConfig {
     pub effect: Effect,
 }
 
-pub fn validate(targets: Targets, effect: Effect) -> io::Result<()> {
-    if !targets.any()
-        || targets.header > 3
-        || targets.leds > 120
-        || (targets.strips && targets.leds == 0)
-        || effect.mode > CROSSFADE
+pub fn validate_effect(effect: Effect) -> io::Result<()> {
+    if effect.mode > CROSSFADE
         || effect.is_gradient() != effect.end_color.is_some()
         || effect.end_color.is_some_and(|color| color > 0xffffff)
         || effect.brightness > 100
@@ -225,11 +326,54 @@ pub fn validate(targets: Targets, effect: Effect) -> io::Result<()> {
     Ok(())
 }
 
+pub fn validate(targets: Targets, effect: Effect) -> io::Result<()> {
+    if !targets.any()
+        || targets.header > 3
+        || targets.leds > 120
+        || (targets.strips && targets.leds == 0)
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    validate_effect(effect)
+}
+
+pub fn validate_cherry_config(config: &CherryConfig) -> io::Result<()> {
+    match config {
+        CherryConfig::Effect(effect) => {
+            validate_effect(*effect)?;
+            if effect.keyboard_mode().is_none() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(())
+        }
+        CherryConfig::PerKey { paint, brightness } => {
+            CherryConfig::per_key_colors(paint, *brightness).map(|_| ())
+        }
+    }
+}
+
+pub fn validate_logitech_config(config: &LogitechConfig) -> io::Result<()> {
+    match config {
+        LogitechConfig::Effect(effect) => validate_effect(*effect),
+        LogitechConfig::PerKey { paint, brightness } => {
+            LogitechConfig::per_key_colors(paint, *brightness).map(|_| ())
+        }
+    }
+}
+
 pub fn service_config_path() -> Option<PathBuf> {
     let base = std::env::var_os("ProgramData")
         .or_else(|| std::env::var_os("PROGRAMDATA"))
         .map(PathBuf::from)?;
     Some(base.join("MyDeviceCenter").join("lighting.json"))
+}
+
+pub fn service_cherry_config_path() -> Option<PathBuf> {
+    service_config_path().map(|p| p.with_file_name("cherry-keyboard.json"))
+}
+
+pub fn service_logitech_config_path() -> Option<PathBuf> {
+    service_config_path().map(|p| p.with_file_name("logitech-keyboard.json"))
 }
 
 pub fn load_config(path: &Path) -> Option<LightingConfig> {
@@ -239,12 +383,25 @@ pub fn load_config(path: &Path) -> Option<LightingConfig> {
     Some(config)
 }
 
-pub fn save_config(path: &Path, config: &LightingConfig) -> io::Result<()> {
-    validate(config.targets, config.effect)?;
+pub fn load_cherry_config(path: &Path) -> Option<CherryConfig> {
+    let text = fs::read_to_string(path).ok()?;
+    let config: CherryConfig = serde_json::from_str(&text).ok()?;
+    validate_cherry_config(&config).ok()?;
+    Some(config)
+}
+
+pub fn load_logitech_config(path: &Path) -> Option<LogitechConfig> {
+    let text = fs::read_to_string(path).ok()?;
+    let config: LogitechConfig = serde_json::from_str(&text).ok()?;
+    validate_logitech_config(&config).ok()?;
+    Some(config)
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let data = serde_json::to_vec_pretty(config)?;
+    let data = serde_json::to_vec_pretty(value)?;
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     // Replace the previous configuration only after a complete atomic write.
     let mut file = fs::File::create_new(&tmp)?;
@@ -257,6 +414,21 @@ pub fn save_config(path: &Path, config: &LightingConfig) -> io::Result<()> {
     result
 }
 
+pub fn save_config(path: &Path, config: &LightingConfig) -> io::Result<()> {
+    validate(config.targets, config.effect)?;
+    write_json_atomic(path, config)
+}
+
+pub fn save_cherry_config(path: &Path, config: &CherryConfig) -> io::Result<()> {
+    validate_cherry_config(config)?;
+    write_json_atomic(path, config)
+}
+
+pub fn save_logitech_config(path: &Path, config: &LogitechConfig) -> io::Result<()> {
+    validate_logitech_config(config)?;
+    write_json_atomic(path, config)
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Status {
     pub running: bool,
@@ -267,6 +439,28 @@ pub struct Status {
     pub config: Option<LightingConfig>,
     #[serde(default)]
     pub config_save_failed: bool,
+    #[serde(default)]
+    pub cherry_running: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cherry_note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cherry_config: Option<CherryConfig>,
+    #[serde(default)]
+    pub cherry_config_save_failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cherry_hw: Option<KeyboardSettings>,
+    #[serde(default)]
+    pub logitech_device: DeviceStatus,
+    #[serde(default)]
+    pub logitech_running: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub logitech_note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logitech_config: Option<LogitechConfig>,
+    #[serde(default)]
+    pub logitech_config_save_failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logitech_hw: Option<HardwareState>,
 }
 
 #[cfg(test)]
@@ -280,6 +474,7 @@ mod tests {
         let cfg = LightingConfig {
             targets: Targets {
                 keyboard: false,
+                logitech: false,
                 memory: true,
                 strips: true,
                 header: 2,
@@ -325,6 +520,118 @@ mod tests {
         assert!(save_config(&path, &invalid).is_err());
         fs::write(&path, r#"{"targets":{"keyboard":false,"memory":false,"strips":false,"header":0,"leds":20},"effect":{"mode":0,"color":0,"brightness":100,"speed":50}}"#).unwrap();
         assert_eq!(load_config(&path), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logitech_config_roundtrips_independently_and_preserves_legacy_lighting_json() {
+        let dir = std::env::temp_dir().join(format!("mdc-logi-cfg-{}", std::process::id()));
+        let sync_path = dir.join("lighting.json");
+        let logi_path = dir.join("logitech-keyboard.json");
+
+        // Legacy lighting.json without `logitech` must still load cleanly.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &sync_path,
+            r#"{"targets":{"keyboard":false,"memory":true,"strips":true,"header":0,"leds":20},"effect":{"mode":0,"color":47359,"brightness":100,"speed":50}}"#,
+        )
+        .unwrap();
+        let legacy = load_config(&sync_path).unwrap();
+        assert!(!legacy.targets.logitech);
+        assert!(legacy.targets.memory && legacy.targets.strips);
+
+        // Standalone Logitech effect & 92-key per-key configs persist cleanly.
+        let eff = LogitechConfig::Effect(Effect {
+            mode: GRADIENT,
+            color: 0xff4400,
+            end_color: Some(0x00b8ff),
+            brightness: 70,
+            speed: 50,
+        });
+        save_logitech_config(&logi_path, &eff).unwrap();
+        assert_eq!(load_logitech_config(&logi_path), Some(eff));
+
+        let mut paint = vec![None; PRO_X_RAPID_KEYS];
+        paint[0] = Some(0x00ff00);
+        paint[5] = Some(0xff0000);
+        let per_key = LogitechConfig::PerKey {
+            paint,
+            brightness: 50,
+        };
+        save_logitech_config(&logi_path, &per_key).unwrap();
+        assert_eq!(load_logitech_config(&logi_path), Some(per_key.clone()));
+        if let LogitechConfig::PerKey { paint, brightness } = per_key {
+            let colors = LogitechConfig::per_key_colors(&paint, brightness).unwrap();
+            assert_eq!(colors[0], 0x007f00);
+            assert_eq!(colors[5], 0x7f0000);
+            assert_eq!(colors[1], 0);
+        }
+
+        // Invalid lengths or out-of-range colors are rejected.
+        assert!(
+            save_logitech_config(
+                &logi_path,
+                &LogitechConfig::PerKey {
+                    paint: vec![None; 87],
+                    brightness: 100
+                }
+            )
+            .is_err()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cherry_config_roundtrips_independently_and_rejects_unsupported_modes() {
+        let dir = std::env::temp_dir().join(format!("mdc-cherry-cfg-{}", std::process::id()));
+        let path = dir.join("cherry-keyboard.json");
+
+        let eff = CherryConfig::Effect(Effect {
+            mode: CROSSFADE,
+            color: 0xff4400,
+            end_color: Some(0x00b8ff),
+            brightness: 80,
+            speed: 55,
+        });
+        save_cherry_config(&path, &eff).unwrap();
+        assert_eq!(load_cherry_config(&path), Some(eff));
+
+        let mut paint = vec![None; TKL_KEYS];
+        paint[0] = Some(0x804020);
+        let per_key = CherryConfig::PerKey {
+            paint,
+            brightness: 50,
+        };
+        save_cherry_config(&path, &per_key).unwrap();
+        assert_eq!(load_cherry_config(&path), Some(per_key.clone()));
+        if let CherryConfig::PerKey { paint, brightness } = per_key {
+            let colors = CherryConfig::per_key_colors(&paint, brightness).unwrap();
+            assert_eq!(colors[0], 0x402010);
+            assert_eq!(colors[1], 0);
+        }
+
+        // Unsupported CHERRY modes (Flash, GRADIENT) and wrong key count are rejected.
+        assert!(
+            save_cherry_config(
+                &path,
+                &CherryConfig::Effect(Effect {
+                    mode: GRADIENT,
+                    end_color: Some(0x00ff00),
+                    ..Default::default()
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            save_cherry_config(
+                &path,
+                &CherryConfig::PerKey {
+                    paint: vec![None; 92],
+                    brightness: 100,
+                }
+            )
+            .is_err()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

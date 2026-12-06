@@ -3,9 +3,9 @@ use crate::service::Setup;
 use async_channel::Sender;
 use mdc_service::{
     BoardFrame, BoardReply, State,
-    lighting::{Command, DeviceStatus, Effect, Status, Targets},
+    lighting::{CherryConfig, Command, DeviceStatus, Effect, LogitechConfig, Status, Targets},
 };
-use std::sync::mpsc;
+use std::sync::{Condvar, Mutex, mpsc};
 use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
 use mdc_core::{Monitor, Snapshot, board, probe};
@@ -21,6 +21,41 @@ use std::{
 enum Action {
     Setup(Setup),
     Lights(Command),
+    Wake,
+}
+
+#[derive(Default)]
+struct RefreshFlags {
+    cherry: AtomicBool,
+    logitech: AtomicBool,
+    wake_queued: AtomicBool,
+}
+
+impl RefreshFlags {
+    fn take_command(&self) -> Option<Command> {
+        if self.logitech.swap(false, Ordering::AcqRel) {
+            Some(Command::LogitechRefresh)
+        } else if self.cherry.swap(false, Ordering::AcqRel) {
+            Some(Command::CherryRefresh)
+        } else {
+            None
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.logitech.load(Ordering::Acquire) || self.cherry.load(Ordering::Acquire)
+    }
+}
+
+fn device_is_live(status: DeviceStatus) -> bool {
+    matches!(
+        status,
+        DeviceStatus::Ready
+            | DeviceStatus::Sent
+            | DeviceStatus::Verified
+            | DeviceStatus::Playing
+            | DeviceStatus::Stopped
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,11 +130,23 @@ pub struct Telemetry {
     pub lighting_running: bool,
     pub lighting_devices: [DeviceStatus; 3],
     pub lighting_config_save_failed: bool,
+    pub cherry_running: bool,
+    pub cherry_note: String,
+    pub cherry_config_save_failed: bool,
+    pub cherry_hw: Option<mdc_core::rgb::KeyboardSettings>,
+    pub logitech_device: DeviceStatus,
+    pub logitech_running: bool,
+    pub logitech_note: String,
+    pub logitech_config_save_failed: bool,
+    pub logitech_hw: Option<mdc_core::rgb::logitech::HardwareState>,
     service: Option<State>,
     setup_pending: Option<Setup>,
     setup_error: Option<String>,
     auto_connect: AutoConnect,
     actions: mpsc::SyncSender<Action>,
+    fast_poll: Arc<AtomicBool>,
+    refresh: Arc<RefreshFlags>,
+    probe_wake: Arc<(Mutex<bool>, Condvar)>,
     active: Arc<AtomicBool>,
     pending: bool,
     waiting_for_board: bool,
@@ -139,7 +186,12 @@ impl LightingDiscovery {
 }
 
 // Serialize actions and polling so an old status cannot overtake an apply/stop reply.
-fn service_loop(requests: mpsc::Receiver<Action>, events: Sender<Event>) {
+fn service_loop(
+    requests: mpsc::Receiver<Action>,
+    events: Sender<Event>,
+    fast_poll: Arc<AtomicBool>,
+    refresh: Arc<RefreshFlags>,
+) {
     let mut next = Duration::ZERO;
     let mut discovery = LightingDiscovery::default();
     loop {
@@ -153,10 +205,22 @@ fn service_loop(requests: mpsc::Receiver<Action>, events: Sender<Event>) {
                 continue;
             }
             Ok(Action::Lights(command)) => command,
+            Ok(Action::Wake) => {
+                refresh.wake_queued.store(false, Ordering::Release);
+                refresh.take_command().unwrap_or(Command::Status)
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => Command::Status,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                refresh.take_command().unwrap_or(Command::Status)
+            }
         };
-        next = Duration::from_secs(2);
+        next = if refresh.has_pending() {
+            Duration::ZERO
+        } else if fast_poll.load(Ordering::Acquire) {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(2)
+        };
         let state = mdc_service::state();
         let pid = match &state {
             Ok(State::Running(pid)) => Some(*pid),
@@ -167,7 +231,7 @@ fn service_loop(requests: mpsc::Receiver<Action>, events: Sender<Event>) {
             break;
         }
         if let Some(pid) = pid {
-            if !matches!(command, Command::Status) {
+            if !matches!(command, Command::Status) && !refresh.has_pending() {
                 next = Duration::from_millis(350);
             }
             let probing = matches!(command, Command::Probe);
@@ -190,18 +254,29 @@ fn clock() -> String {
 impl Telemetry {
     pub fn start(cx: &mut Context<Desktop>, smoke: bool) -> Self {
         let (tx, rx) = async_channel::bounded(16);
-        let (actions, requests) = mpsc::sync_channel(1);
+        let (actions, requests) = mpsc::sync_channel(4);
+        let fast_poll = Arc::new(AtomicBool::new(false));
+        let refresh = Arc::new(RefreshFlags::default());
+        let probe_wake = Arc::new((Mutex::new(false), Condvar::new()));
         if !smoke {
             let events = tx.clone();
-            thread::spawn(move || service_loop(requests, events));
+            let fast = fast_poll.clone();
+            let refresh_flags = refresh.clone();
+            thread::spawn(move || service_loop(requests, events, fast, refresh_flags));
         }
         let probes = tx.clone();
+        let wake = probe_wake.clone();
         thread::spawn(move || {
             while probes
                 .send_blocking(Event::Probe(Box::new(probe::run())))
                 .is_ok()
             {
-                thread::sleep(Duration::from_secs(10));
+                let mut guard = wake.0.lock().unwrap();
+                if !*guard {
+                    let (g, _) = wake.1.wait_timeout(guard, Duration::from_secs(10)).unwrap();
+                    guard = g;
+                }
+                *guard = false;
             }
         });
         let samples = tx.clone();
@@ -245,6 +320,13 @@ impl Telemetry {
                             }
                             Event::Probe(p) => {
                                 d.probe = Some(p);
+                                d.sync_peripheral_ui(
+                                    ui.page,
+                                    &mut ui.lights,
+                                    &mut ui.picker,
+                                    &mut ui.drag,
+                                    smoke,
+                                );
                             }
                             Event::Error(err) => d.error = Some(err),
                             Event::Board(mut frame, reply) => {
@@ -285,6 +367,7 @@ impl Telemetry {
                                     Ok(state) => {
                                         if d.service != Some(state) {
                                             d.lighting_devices = Default::default();
+                                            d.logitech_device = Default::default();
                                         }
                                         d.service = Some(state);
                                         if d.auto_connect.should_connect(state)
@@ -307,6 +390,20 @@ impl Telemetry {
                                     d.lighting_note.clear();
                                     d.lighting_devices = Default::default();
                                     d.lighting_config_save_failed = false;
+                                    d.cherry_running = false;
+                                    d.cherry_note.clear();
+                                    d.cherry_config_save_failed = false;
+                                    d.cherry_hw = None;
+                                    d.logitech_device = Default::default();
+                                    d.logitech_running = false;
+                                    d.logitech_note.clear();
+                                    d.logitech_config_save_failed = false;
+                                    d.logitech_hw = None;
+                                    d.close_disconnected_overlays(
+                                        ui.page,
+                                        &mut ui.picker,
+                                        &mut ui.drag,
+                                    );
                                 }
                             }
                             Event::Setup(result) => {
@@ -327,15 +424,67 @@ impl Telemetry {
                             }
                             Event::Lights(result) => match result {
                                 Ok(status) => {
+                                    let prev_cherry_unavail =
+                                        d.lighting_devices[1] == DeviceStatus::Unavailable;
+                                    let prev_cherry_live = device_is_live(d.lighting_devices[1]);
+                                    let prev_logi_unavail =
+                                        d.logitech_device == DeviceStatus::Unavailable;
+                                    let prev_logi_live = device_is_live(d.logitech_device);
+                                    let next_cherry_unavail =
+                                        status.devices[1] == DeviceStatus::Unavailable;
+                                    let next_cherry_live = device_is_live(status.devices[1]);
+                                    let next_logi_unavail =
+                                        status.logitech_device == DeviceStatus::Unavailable;
+                                    let next_logi_live = device_is_live(status.logitech_device);
+                                    if prev_cherry_unavail != next_cherry_unavail
+                                        || prev_cherry_live != next_cherry_live
+                                        || prev_logi_unavail != next_logi_unavail
+                                        || prev_logi_live != next_logi_live
+                                    {
+                                        *d.probe_wake.0.lock().unwrap() = true;
+                                        d.probe_wake.1.notify_one();
+                                    }
                                     d.lighting_running = status.running;
                                     d.lighting_note = status.note;
                                     d.lighting_devices = status.devices;
                                     d.lighting_config_save_failed = status.config_save_failed;
+                                    d.cherry_running = status.cherry_running;
+                                    d.cherry_note = status.cherry_note;
+                                    d.cherry_config_save_failed = status.cherry_config_save_failed;
+                                    d.cherry_hw = status.cherry_hw;
+                                    d.logitech_device = status.logitech_device;
+                                    d.logitech_running = status.logitech_running;
+                                    d.logitech_note = status.logitech_note;
+                                    d.logitech_config_save_failed =
+                                        status.logitech_config_save_failed;
+                                    d.logitech_hw = status.logitech_hw;
                                     ui.lights.sync_from_service(status.config);
+                                    ui.lights.sync_cherry_from_service(
+                                        status.cherry_config,
+                                        status.cherry_hw,
+                                    );
+                                    ui.lights.sync_logitech_from_service(status.logitech_config);
+                                    d.sync_peripheral_ui(
+                                        ui.page,
+                                        &mut ui.lights,
+                                        &mut ui.picker,
+                                        &mut ui.drag,
+                                        smoke,
+                                    );
                                 }
                                 Err(e) => {
                                     d.lighting_devices = Default::default();
+                                    d.cherry_hw = None;
+                                    d.logitech_device = Default::default();
+                                    d.logitech_hw = None;
                                     d.lighting_note = format!("灯光服务通信失败。{e}");
+                                    d.cherry_note = d.lighting_note.clone();
+                                    d.logitech_note = d.lighting_note.clone();
+                                    d.close_disconnected_overlays(
+                                        ui.page,
+                                        &mut ui.picker,
+                                        &mut ui.drag,
+                                    );
                                 }
                             },
                             Event::Timeout => {
@@ -369,11 +518,23 @@ impl Telemetry {
             lighting_running: false,
             lighting_devices: Default::default(),
             lighting_config_save_failed: false,
+            cherry_running: false,
+            cherry_note: String::new(),
+            cherry_config_save_failed: false,
+            cherry_hw: None,
+            logitech_device: Default::default(),
+            logitech_running: false,
+            logitech_note: String::new(),
+            logitech_config_save_failed: false,
+            logitech_hw: None,
             service: None,
             setup_pending: None,
             setup_error: None,
             auto_connect: AutoConnect::Ready,
             actions,
+            fast_poll,
+            refresh,
+            probe_wake,
             active: Default::default(),
             pending: false,
             waiting_for_board: false,
@@ -408,16 +569,217 @@ impl Telemetry {
         self.send_lighting(effect.apply_sync(targets))
     }
 
-    pub fn apply_device_lighting(&mut self, targets: Targets, effect: Effect) {
-        if !self.lighting_running && !targets.any() {
-            self.lighting_note = "请先选择设备".into();
-            return;
-        }
-        self.send_lighting(effect.apply(targets));
+    pub fn set_keyboard_page_active(&self, active: bool) {
+        self.fast_poll.store(active, Ordering::Release);
     }
 
-    pub fn apply_keys(&mut self, colors: [u32; mdc_core::rgb::TKL_KEYS]) {
-        self.send_lighting(Command::PerKey(colors.into()));
+    pub fn cherry_connected(&self) -> bool {
+        if self.service_running() {
+            match self.lighting_devices[1] {
+                DeviceStatus::Unavailable => return false,
+                DeviceStatus::Ready
+                | DeviceStatus::Sent
+                | DeviceStatus::Verified
+                | DeviceStatus::Playing
+                | DeviceStatus::Stopped => return true,
+                _ => {}
+            }
+        }
+        self.probe.as_ref().is_some_and(|p| {
+            p.hid_interfaces
+                .as_ref()
+                .is_ok_and(|hid| hid.iter().any(|h| h.vid_pid == "046A:01BC"))
+        })
+    }
+
+    pub fn logitech_connected(&self) -> bool {
+        if self.service_running() {
+            match self.logitech_device {
+                DeviceStatus::Unavailable => return false,
+                DeviceStatus::Ready
+                | DeviceStatus::Sent
+                | DeviceStatus::Verified
+                | DeviceStatus::Playing
+                | DeviceStatus::Stopped => return true,
+                _ => {}
+            }
+        }
+        self.probe.as_ref().is_some_and(|p| {
+            p.hid_interfaces
+                .as_ref()
+                .is_ok_and(|hid| hid.iter().any(|h| h.vid_pid == "046D:C35B"))
+        })
+    }
+
+    pub fn cherry_verified_connected(&self) -> bool {
+        if self.service_running() {
+            matches!(
+                self.lighting_devices[1],
+                DeviceStatus::Ready
+                    | DeviceStatus::Sent
+                    | DeviceStatus::Verified
+                    | DeviceStatus::Playing
+                    | DeviceStatus::Stopped
+            )
+        } else {
+            self.cherry_connected()
+        }
+    }
+
+    pub fn logitech_verified_connected(&self) -> bool {
+        if self.service_running() {
+            matches!(
+                self.logitech_device,
+                DeviceStatus::Ready
+                    | DeviceStatus::Sent
+                    | DeviceStatus::Verified
+                    | DeviceStatus::Playing
+                    | DeviceStatus::Stopped
+            )
+        } else {
+            self.logitech_connected()
+        }
+    }
+
+    /// Apply or stop independent CHERRY MX 1.1 TKL lighting without disturbing synced devices.
+    pub fn apply_cherry_lighting(&mut self, config: CherryConfig) -> bool {
+        if self.setup_pending.is_some() {
+            return false;
+        }
+        let command = if self.cherry_running {
+            Command::CherryStop
+        } else {
+            Command::CherryApply(config)
+        };
+        let applying = matches!(command, Command::CherryApply(_));
+        if self.actions.try_send(Action::Lights(command)).is_ok() {
+            self.cherry_note = "正在等待服务确认".into();
+            applying
+        } else {
+            self.cherry_note = "灯光服务忙，请稍后重试".into();
+            false
+        }
+    }
+
+    /// Apply or stop independent Logitech PRO X TKL RAPID lighting without affecting synced devices.
+    pub fn apply_logitech_lighting(&mut self, config: LogitechConfig) -> bool {
+        if self.setup_pending.is_some() {
+            return false;
+        }
+        let command = if self.logitech_running {
+            Command::LogitechStop
+        } else {
+            Command::LogitechApply(config)
+        };
+        let applying = matches!(command, Command::LogitechApply(_));
+        if self.actions.try_send(Action::Lights(command)).is_ok() {
+            self.logitech_note = "正在等待服务确认".into();
+            applying
+        } else {
+            self.logitech_note = "灯光服务忙，请稍后重试".into();
+            false
+        }
+    }
+
+    fn close_disconnected_overlays(
+        &self,
+        page: Page,
+        picker: &mut Option<picker::Picker>,
+        drag: &mut Option<(Drag, Bounds<Pixels>)>,
+    ) {
+        if (page == Page::Keyboard && !self.cherry_connected())
+            || (page == Page::Logitech && !self.logitech_connected())
+        {
+            *picker = None;
+            *drag = None;
+        }
+    }
+
+    fn sync_peripheral_ui(
+        &self,
+        page: Page,
+        lights: &mut lighting::Lights,
+        picker: &mut Option<picker::Picker>,
+        drag: &mut Option<(Drag, Bounds<Pixels>)>,
+        smoke: bool,
+    ) {
+        self.close_disconnected_overlays(page, picker, drag);
+        // Do not flip `last_peripheral` mid-probe while either peripheral slot is still Pending/Unknown.
+        let settled = !self.service_running()
+            || (!matches!(
+                self.lighting_devices[1],
+                DeviceStatus::Unknown | DeviceStatus::Pending
+            ) && !matches!(
+                self.logitech_device,
+                DeviceStatus::Unknown | DeviceStatus::Pending
+            ));
+        if settled
+            && let Some(peripheral) = lights.note_connected_peripherals(
+                self.cherry_verified_connected(),
+                self.logitech_verified_connected(),
+            )
+            && !smoke
+        {
+            lighting::save_last_peripheral(peripheral);
+        }
+    }
+
+    pub fn release_logitech_lighting(&mut self) -> bool {
+        if self.setup_pending.is_some() {
+            return false;
+        }
+        if self
+            .actions
+            .try_send(Action::Lights(Command::LogitechRelease))
+            .is_ok()
+        {
+            self.logitech_note = "正在恢复板载灯效".into();
+            true
+        } else {
+            self.logitech_note = "灯光服务忙，请稍后重试".into();
+            false
+        }
+    }
+
+    /// Silent automatic state refresh when entering the CHERRY keyboard page.
+    /// Coalesced via atomic flags so rapid tab switches never saturate the command queue.
+    pub fn auto_refresh_cherry(&self) {
+        if self.service_running() && self.setup_pending.is_none() {
+            self.refresh.cherry.store(true, Ordering::Release);
+            if !self.refresh.wake_queued.swap(true, Ordering::AcqRel)
+                && self.actions.try_send(Action::Wake).is_err()
+            {
+                self.refresh.wake_queued.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Silent automatic state refresh when entering the Logitech keyboard page.
+    /// Coalesced via atomic flags so rapid tab switches never saturate the command queue.
+    pub fn auto_refresh_logitech(&self) {
+        if self.service_running() && self.setup_pending.is_none() {
+            self.refresh.logitech.store(true, Ordering::Release);
+            if !self.refresh.wake_queued.swap(true, Ordering::AcqRel)
+                && self.actions.try_send(Action::Wake).is_err()
+            {
+                self.refresh.wake_queued.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn ghub_status(&self) -> &'static str {
+        match self.probe.as_ref().map(|p| &p.ghub_service_active) {
+            None => "正在检测",
+            Some(Err(_)) => "检测失败",
+            Some(Ok(true)) => "运行中",
+            Some(Ok(false)) => "未运行",
+        }
+    }
+
+    pub fn ghub_busy(&self) -> bool {
+        self.probe
+            .as_ref()
+            .is_some_and(|p| matches!(p.ghub_service_active, Ok(true)))
     }
 
     fn send_lighting(&mut self, command: Command) -> bool {
@@ -658,6 +1020,8 @@ impl Desktop {
             ("ASUS 风扇策略", Some(d.profile().into())),
             ("Aura HID", Some(d.hid("0B05:19AF").into())),
             ("CHERRY HID", Some(d.hid("046A:01BC").into())),
+            ("PRO X RAPID HID", Some(d.hid("046D:C35B").into())),
+            ("Logitech G HUB", Some(d.ghub_status().into())),
         ];
 
         let mut panel = col()
@@ -857,6 +1221,7 @@ mod tests {
         let mut discovery = LightingDiscovery::default();
         let targets = Targets {
             keyboard: false,
+            logitech: false,
             memory: true,
             strips: false,
             header: 0,
@@ -949,5 +1314,24 @@ mod tests {
         assert!(Setup::Install.available(Some(State::Missing)));
         assert!(Setup::Start.available(Some(State::Stopped)));
         assert!(!Setup::Start.available(Some(State::Running(10))));
+    }
+
+    #[test]
+    fn refresh_flags_coalesce_both_keyboards_cleanly() {
+        let flags = RefreshFlags::default();
+        assert!(!flags.has_pending());
+        assert!(flags.take_command().is_none());
+
+        flags.cherry.store(true, Ordering::Release);
+        flags.logitech.store(true, Ordering::Release);
+        assert!(flags.has_pending());
+        assert!(matches!(
+            flags.take_command(),
+            Some(Command::LogitechRefresh)
+        ));
+        assert!(flags.has_pending());
+        assert!(matches!(flags.take_command(), Some(Command::CherryRefresh)));
+        assert!(!flags.has_pending());
+        assert!(flags.take_command().is_none());
     }
 }

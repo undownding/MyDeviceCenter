@@ -1,7 +1,9 @@
 //! Native, model-specific RGB output. Never open a keyboard input collection.
 //! Protocol references and tested devices are documented in docs/hardware-controls.md.
 use hidapi::{HidApi, HidDevice};
+use serde::{Deserialize, Serialize};
 mod cherry;
+pub mod logitech;
 pub use cherry::TKL_KEYS;
 use std::{io, ptr::null};
 use windows_sys::Win32::{
@@ -103,7 +105,7 @@ impl Lease {
         Self::take(windows_sys::w!("Global\\Access_SMBUS.HTP.Method"))
     }
 
-    fn take(name: *const u16) -> io::Result<Self> {
+    pub(crate) fn take(name: *const u16) -> io::Result<Self> {
         // SAFETY: callers pass a static UTF-16 NUL-terminated mutex name.
         unsafe {
             let h = CreateMutexW(null(), 0, name);
@@ -132,17 +134,18 @@ impl Drop for Lease {
 
 /// Query service state only. The application never stops or starts vendor services.
 pub fn lighting_service_active() -> io::Result<bool> {
-    // SAFETY: both handles are checked on open and closed on all return paths.
+    service_active(windows_sys::w!("LightingService"))
+}
+
+pub(crate) fn service_active(name: *const u16) -> io::Result<bool> {
+    // SAFETY: both handles are checked on open and closed on all return paths;
+    // callers pass a static UTF-16 NUL-terminated service name.
     unsafe {
         let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let svc = OpenServiceW(
-            scm,
-            windows_sys::w!("LightingService"),
-            SERVICE_QUERY_STATUS,
-        );
+        let svc = OpenServiceW(scm, name, SERVICE_QUERY_STATUS);
         let err = io::Error::last_os_error();
         CloseServiceHandle(scm);
         if svc.is_null() {
@@ -163,7 +166,7 @@ pub fn lighting_service_active() -> io::Result<bool> {
     }
 }
 
-fn send(dev: &HidDevice, data: &[u8]) -> io::Result<()> {
+pub(crate) fn send(dev: &HidDevice, data: &[u8]) -> io::Result<()> {
     let n = dev.write(data).map_err(io::Error::other)?;
     // hidapi windows-native returns zero for synchronous WriteFile success.
     if n != 0 && n != data.len() {
@@ -231,7 +234,7 @@ fn cherry_packet(mode: KeyboardMode, rgb: u32, brightness: u8, speed: u8) -> [u8
 }
 
 /// Stored CHERRY configuration. Neither level nor delay measures the current animation frame.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyboardSettings {
     pub effect_id: u8,
     pub brightness_level: u8,
@@ -268,6 +271,16 @@ pub struct Keyboard {
 }
 
 impl Keyboard {
+    /// Read-only USB HID presence check without claiming the device or sending reports.
+    pub fn connected() -> bool {
+        HidApi::new().is_ok_and(|api| {
+            api.device_list().any(|d| {
+                (d.vendor_id(), d.product_id(), d.usage_page(), d.usage())
+                    == (0x046a, 0x01bc, 0xff1c, 0x0092)
+            })
+        })
+    }
+
     pub fn open() -> io::Result<Self> {
         let lease = Lease::take(windows_sys::w!("Local\\MyDeviceCenter-Cherry-01BC"))?;
         Ok(Self {
@@ -283,7 +296,7 @@ impl Keyboard {
         KeyboardSettings::decode(config, off)
     }
 
-    fn set(&self, mode: KeyboardMode, rgb: u32, brightness: u8, speed: u8) -> io::Result<()> {
+    pub fn set(&self, mode: KeyboardMode, rgb: u32, brightness: u8, speed: u8) -> io::Result<()> {
         let reply = exchange(&self.dev, cherry_packet(mode, rgb, brightness, speed))?;
         if reply[3] != 6 {
             return Err(io::Error::other(format!(

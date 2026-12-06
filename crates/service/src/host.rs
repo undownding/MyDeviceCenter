@@ -214,6 +214,7 @@ fn serve(ready: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         });
         // The lighting job belongs to the service, independent of either pipe connection.
         output.apply_saved();
+        output.start_watcher();
         let result = lights.listen(&RUNNING, |peer| {
             crate::serve_lights(peer, &RUNNING, |command| output.command(command))
         });

@@ -28,12 +28,14 @@ enum Page {
     Sync,
     Effects,
     Keyboard,
+    Logitech,
     Settings,
 }
 
 struct Desktop {
     data: Telemetry,
     page: Page,
+    last_page: Page,
     collapsed: bool,
     monitor_scroll: [gpui::ScrollHandle; 5],
     confirm_remove: bool,
@@ -55,6 +57,7 @@ impl Desktop {
         Self {
             data: Telemetry::start(cx, smoke),
             page: Page::Home,
+            last_page: Page::Home,
             collapsed: false,
             monitor_scroll: Default::default(),
             confirm_remove: false,
@@ -126,29 +129,45 @@ impl Desktop {
                     .pl(px(19.))
                     .child(icon("menu", 19., MUTED)),
             );
-        for (idx, (page, name, glyph)) in [
-            (Page::Home, "控制面板", "home"),
-            (Page::Fan, "风扇调节", "fan"),
-            (Page::Sync, "灯效同步", "lighting"),
-            (Page::Keyboard, "CHERRY 键盘", "keyboard"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if idx == 1 || idx == 3 {
+        let (show_cherry, show_logitech) = self
+            .lights
+            .display_peripherals(self.data.cherry_connected(), self.data.logitech_connected());
+        let mut items: Vec<(Page, &str, &str, Option<&str>)> = vec![
+            (Page::Home, "控制面板", "home", None),
+            (Page::Fan, "风扇调节", "fan", Some("硬件管理")),
+            (Page::Sync, "灯效同步", "lighting", None),
+        ];
+        let mut first_peripheral = true;
+        if show_cherry {
+            items.push((
+                Page::Keyboard,
+                "CHERRY 键盘",
+                "keyboard",
+                first_peripheral.then_some("外设"),
+            ));
+            first_peripheral = false;
+        }
+        if show_logitech {
+            items.push((
+                Page::Logitech,
+                "PRO X RAPID",
+                "keyboard",
+                first_peripheral.then_some("外设"),
+            ));
+        }
+        for (page, name, glyph, section) in items {
+            if let Some(title) = section {
                 side = side.child(
                     div()
                         .h(px(if self.collapsed { 16. } else { 42. }))
                         .pl(px(19.))
                         .pt(px(16.))
-                        .when(!self.collapsed, |d| {
-                            d.child(label(if idx == 1 { "硬件管理" } else { "外设" }, 12., DIM))
-                        }),
+                        .when(!self.collapsed, |d| d.child(label(title, 12., DIM))),
                 );
             }
             let active = self.page == page || (self.page == Page::Effects && page == Page::Sync);
             side = side.child(
-                tap(("nav", idx), cx, move |s| s.page = page)
+                tap(("nav", page as usize), cx, move |s| s.page = page)
                     .h(px(44.))
                     .pl(px(15.))
                     .gap(px(12.))
@@ -215,10 +234,28 @@ impl Render for Desktop {
         if self.page != Page::Fan {
             self.fan.clear_history();
         }
+        if self.page != self.last_page {
+            self.last_page = self.page;
+            self.data
+                .set_keyboard_page_active(matches!(self.page, Page::Keyboard | Page::Logitech));
+            match self.page {
+                Page::Keyboard if !self.smoke => self.data.auto_refresh_cherry(),
+                Page::Logitech if !self.smoke => self.data.auto_refresh_logitech(),
+                _ => {}
+            }
+        }
+        if (self.page == Page::Keyboard && !self.data.cherry_connected())
+            || (self.page == Page::Logitech && !self.data.logitech_connected())
+        {
+            self.picker = None;
+            self.drag = None;
+        }
         self.lights.update_device_selection(
             self.page,
             self.data.probe.as_ref().map(|p| &p.hid_interfaces),
+            self.data.system().map(|s| s.memory_rgb.is_some()),
             self.data.lighting_devices,
+            self.data.logitech_device,
         );
         let viewport = window.viewport_size();
         let inset = if viewport.width < px(1200.) { 24. } else { 32. };
@@ -230,6 +267,7 @@ impl Render for Desktop {
             Page::Sync => self.sync(w, cx),
             Page::Effects => self.effects(w, window, cx),
             Page::Keyboard => self.keyboard(w, h, window, cx),
+            Page::Logitech => self.logitech_keyboard(w, h, window, cx),
             Page::Settings => self.settings_panel(cx),
         };
         let main = div()

@@ -121,8 +121,21 @@ pub fn tab(
     cx: &mut Context<Desktop>,
     act: impl Fn(&mut Desktop) + 'static,
 ) -> Stateful<Div> {
-    tap(name, cx, act)
-        .justify_center()
+    tab_enabled(name, selected, true, cx, act)
+}
+pub fn tab_enabled(
+    name: &'static str,
+    selected: bool,
+    enabled: bool,
+    cx: &mut Context<Desktop>,
+    act: impl Fn(&mut Desktop) + 'static,
+) -> Stateful<Div> {
+    let base = if enabled {
+        tap(name, cx, act)
+    } else {
+        row().id(name).opacity(0.45)
+    };
+    base.justify_center()
         .px(px(20.))
         .h(px(36.))
         .border_b_2()
@@ -141,7 +154,15 @@ pub fn link(
     cx: &mut Context<Desktop>,
     act: impl Fn(&mut Desktop) + 'static,
 ) -> Stateful<Div> {
-    tap(name, cx, act)
+    link_id(name, name, cx, act)
+}
+pub fn link_id(
+    id: impl Into<ElementId>,
+    name: &'static str,
+    cx: &mut Context<Desktop>,
+    act: impl Fn(&mut Desktop) + 'static,
+) -> Stateful<Div> {
+    tap(id, cx, act)
         .h(px(32.))
         .gap(px(7.))
         .px(px(6.))
@@ -214,37 +235,54 @@ pub fn slider(
     unit: String,
     cx: &mut Context<Desktop>,
 ) -> Div {
+    slider_enabled(name, kind, pct, unit, true, cx)
+}
+pub fn slider_enabled(
+    name: &'static str,
+    kind: Drag,
+    pct: u8,
+    unit: String,
+    enabled: bool,
+    cx: &mut Context<Desktop>,
+) -> Div {
+    let paint = move |b: Bounds<Pixels>, window: &mut Window| {
+        let y = b.center().y;
+        let x = b.left() + b.size.width * (pct as f32 / 100.);
+        window.paint_quad(fill(
+            Bounds::new(point(b.left(), y - px(2.)), size(b.size.width, px(4.))),
+            rgb(0x3b3b40),
+        ));
+        window.paint_quad(fill(
+            Bounds::new(point(b.left(), y - px(2.)), size(x - b.left(), px(4.))),
+            accent_gradient(),
+        ));
+        window.paint_quad(
+            fill(
+                Bounds::new(point(x - px(5.), y - px(7.)), size(px(10.), px(14.))),
+                rgb(TEXT),
+            )
+            .corner_radii(px(2.)),
+        );
+    };
+    let track = if enabled {
+        surface(kind, cx, paint).h(px(22.)).w_full()
+    } else {
+        div()
+            .relative()
+            .h(px(22.))
+            .w_full()
+            .child(canvas(|_, _, _| {}, move |b, _, w, _| paint(b, w)).size_full())
+    };
     col()
         .gap(px(3.))
+        .when(!enabled, |d| d.opacity(0.45))
         .child(
             row()
                 .justify_between()
                 .child(label(name, 13., MUTED))
                 .child(label(unit, 13., TEXT)),
         )
-        .child(
-            surface(kind, cx, move |b, window| {
-                let y = b.center().y;
-                let x = b.left() + b.size.width * (pct as f32 / 100.);
-                window.paint_quad(fill(
-                    Bounds::new(point(b.left(), y - px(2.)), size(b.size.width, px(4.))),
-                    rgb(0x3b3b40),
-                ));
-                window.paint_quad(fill(
-                    Bounds::new(point(b.left(), y - px(2.)), size(x - b.left(), px(4.))),
-                    accent_gradient(),
-                ));
-                window.paint_quad(
-                    fill(
-                        Bounds::new(point(x - px(5.), y - px(7.)), size(px(10.), px(14.))),
-                        rgb(TEXT),
-                    )
-                    .corner_radii(px(2.)),
-                );
-            })
-            .h(px(22.))
-            .w_full(),
-        )
+        .child(track)
 }
 pub fn dot(window: &mut Window, p: Point<Pixels>, radius: f32, color: u32) {
     let r = px(radius);

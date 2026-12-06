@@ -1,22 +1,27 @@
 //! The playback thread owns the device handles and one monotonic frame clock.
 use crate::lighting::{
-    self, CROSSFADE, Command, DeviceStatus, Effect, GRADIENT, LightingConfig, Status, Targets,
-    validate,
+    self, CROSSFADE, CherryConfig, Command, DeviceStatus, Effect, GRADIENT, LightingConfig,
+    LogitechConfig, Status, Targets, validate, validate_cherry_config, validate_logitech_config,
 };
 use mdc_core::{
     dram,
-    rgb::{self, Board, Keyboard, Zone},
+    rgb::{
+        self, Board, Keyboard, KeyboardSettings, Zone,
+        logitech::{CachedIndices, HardwareState, LogitechProXRapid, PRO_X_RAPID_KEYS},
+    },
 };
 use std::{
-    io,
+    fs, io,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+const SLOTS: usize = 4;
 
 fn show(board: &mut Board, targets: Targets, pixels: &[u32]) -> io::Result<()> {
     let n = board.layout().strips;
@@ -32,7 +37,272 @@ fn show(board: &mut Board, targets: Targets, pixels: &[u32]) -> io::Result<()> {
 }
 
 type SendFrame = Box<dyn FnMut(&[u32], f32) -> io::Result<()>>;
-type DeviceStates = Arc<Mutex<[DeviceStatus; 3]>>;
+type DeviceStates = Arc<Mutex<[DeviceStatus; SLOTS]>>;
+type LogitechHwState = Arc<Mutex<Option<HardwareState>>>;
+type CherryHwState = Arc<Mutex<Option<KeyboardSettings>>>;
+
+#[derive(Default, Clone, PartialEq, Eq)]
+struct WatchPlan {
+    sync_static: Option<Effect>,
+    standalone_static: Option<LogitechConfig>,
+}
+
+#[derive(Default)]
+struct WatchWake {
+    logitech: bool,
+    cherry: bool,
+}
+
+struct CountGuard(Arc<AtomicUsize>);
+impl CountGuard {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter.clone())
+    }
+}
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Guarantees the wrapped device (and its Windows HID Lease) is dropped BEFORE
+/// the handle-held counter decrements to zero.
+struct LeasedDevice<T> {
+    dev: T,
+    _guard: CountGuard,
+}
+
+impl<T> LeasedDevice<T> {
+    fn open(
+        handle_held: &Arc<AtomicUsize>,
+        hw_lock: &Mutex<()>,
+        active: &AtomicBool,
+        open_fn: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<Self> {
+        wait_until_zero(handle_held, active, Duration::from_secs(2));
+        if !active.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "已停止发送"));
+        }
+        let _lock = hw_lock.lock().unwrap();
+        if !active.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "已停止发送"));
+        }
+        let guard = CountGuard::acquire(handle_held);
+        let dev = open_fn()?;
+        Ok(Self { dev, _guard: guard })
+    }
+}
+
+fn static_frame_for_logitech(cfg: &LogitechConfig) -> io::Result<[u32; PRO_X_RAPID_KEYS]> {
+    match cfg {
+        LogitechConfig::PerKey { paint, brightness } => {
+            LogitechConfig::per_key_colors(paint, *brightness)
+        }
+        LogitechConfig::Effect(effect) => Ok(effect.logitech_frame(0.)),
+    }
+}
+
+fn wait_until_zero(counter: &AtomicUsize, active: &AtomicBool, max_wait: Duration) -> bool {
+    let deadline = Instant::now() + max_wait;
+    while counter.load(Ordering::Acquire) > 0 && active.load(Ordering::Acquire) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    counter.load(Ordering::Acquire) == 0
+}
+
+struct LogitechWatchCtx<'a> {
+    hw_lock: &'a Mutex<()>,
+    busy: &'a AtomicUsize,
+    sync_held: &'a AtomicUsize,
+    epoch: &'a AtomicU64,
+    plan: &'a Mutex<WatchPlan>,
+    states: &'a DeviceStates,
+    hw: &'a LogitechHwState,
+    logitech_note: &'a Mutex<String>,
+}
+
+impl LogitechWatchCtx<'_> {
+    fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire) > 0 || self.sync_held.load(Ordering::Acquire) > 0
+    }
+}
+
+fn watcher_step(
+    ctx: &LogitechWatchCtx<'_>,
+    was_disconnected: &mut bool,
+    connected: impl Fn() -> bool,
+    poll_hw: impl FnOnce() -> io::Result<HardwareState>,
+    mut restore_frame: impl FnMut(&[u32; PRO_X_RAPID_KEYS]) -> io::Result<HardwareState>,
+) {
+    let Ok(_hw_guard) = ctx.hw_lock.try_lock() else {
+        return;
+    };
+    if ctx.is_busy() {
+        return;
+    }
+    let epoch_before = ctx.epoch.load(Ordering::Acquire);
+    let still_current = || ctx.epoch.load(Ordering::Acquire) == epoch_before && !ctx.is_busy();
+
+    if !connected() {
+        *was_disconnected = true;
+        if !still_current() {
+            return;
+        }
+        *ctx.hw.lock().unwrap() = None;
+        let mut st = ctx.states.lock().unwrap();
+        if st[3] != DeviceStatus::Unavailable {
+            st[3] = DeviceStatus::Unavailable;
+        }
+        return;
+    }
+
+    let state = match poll_hw() {
+        Ok(state) => state,
+        Err(e) => {
+            if e.kind() == io::ErrorKind::NotFound || !connected() {
+                *was_disconnected = true;
+                if still_current() {
+                    *ctx.hw.lock().unwrap() = None;
+                    let mut st = ctx.states.lock().unwrap();
+                    if st[3] != DeviceStatus::Unavailable {
+                        st[3] = DeviceStatus::Unavailable;
+                    }
+                }
+            }
+            return;
+        }
+    };
+
+    if !still_current() {
+        return;
+    }
+
+    // Re-read the live watch plan AFTER hardware I/O so an intervening Stop/Release
+    // is never undone by a stale pre-I/O snapshot.
+    let plan = ctx.plan.lock().unwrap().clone();
+    let needs_restore = !state.sw_controlled || *was_disconnected;
+    if needs_restore && let Some(effect) = plan.sync_static {
+        if !still_current() {
+            return;
+        }
+        let frame = effect.logitech_frame(0.);
+        let Ok(final_hw) = restore_frame(&frame) else {
+            return;
+        };
+        if !still_current() {
+            return;
+        }
+        *ctx.hw.lock().unwrap() = Some(final_hw);
+        ctx.states.lock().unwrap()[3] = DeviceStatus::Sent;
+        *was_disconnected = false;
+        return;
+    }
+    if needs_restore && let Some(cfg) = &plan.standalone_static {
+        if !still_current() {
+            return;
+        }
+        let Ok(frame) = static_frame_for_logitech(cfg) else {
+            return;
+        };
+        let Ok(final_hw) = restore_frame(&frame) else {
+            return;
+        };
+        if !still_current() {
+            return;
+        }
+        *ctx.hw.lock().unwrap() = Some(final_hw);
+        ctx.states.lock().unwrap()[3] = DeviceStatus::Sent;
+        *ctx.logitech_note.lock().unwrap() = "PRO X TKL RAPID 重连后已自动恢复独立灯效".into();
+        *was_disconnected = false;
+        return;
+    }
+
+    if !still_current() {
+        return;
+    }
+    *ctx.hw.lock().unwrap() = Some(state);
+    let mut st = ctx.states.lock().unwrap();
+    if matches!(
+        st[3],
+        DeviceStatus::Unknown | DeviceStatus::Unavailable | DeviceStatus::Failed
+    ) {
+        st[3] = DeviceStatus::Ready;
+    }
+    *was_disconnected = false;
+}
+
+struct CherryWatchCtx<'a> {
+    hw_lock: &'a Mutex<()>,
+    busy: &'a AtomicUsize,
+    sync_held: &'a AtomicUsize,
+    epoch: &'a AtomicU64,
+    states: &'a DeviceStates,
+    hw: &'a CherryHwState,
+}
+
+impl CherryWatchCtx<'_> {
+    fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire) > 0 || self.sync_held.load(Ordering::Acquire) > 0
+    }
+}
+
+/// Strictly read-only CHERRY watcher: tracks USB plug/unplug and hardware settings
+/// without ever re-flashing CHERRY's onboard storage.
+fn cherry_watcher_step<K>(
+    ctx: &CherryWatchCtx<'_>,
+    connected: impl Fn() -> bool,
+    open: impl FnOnce() -> io::Result<K>,
+    read_hw: impl Fn(&K) -> io::Result<KeyboardSettings>,
+) {
+    let Ok(_hw_guard) = ctx.hw_lock.try_lock() else {
+        return;
+    };
+    if ctx.is_busy() {
+        return;
+    }
+    let epoch_before = ctx.epoch.load(Ordering::Acquire);
+    let still_current = || ctx.epoch.load(Ordering::Acquire) == epoch_before && !ctx.is_busy();
+
+    if !connected() {
+        if !still_current() {
+            return;
+        }
+        *ctx.hw.lock().unwrap() = None;
+        let mut st = ctx.states.lock().unwrap();
+        if st[1] != DeviceStatus::Unavailable {
+            st[1] = DeviceStatus::Unavailable;
+        }
+        return;
+    }
+    let Ok(kb) = open() else {
+        if !connected() && still_current() {
+            *ctx.hw.lock().unwrap() = None;
+            let mut st = ctx.states.lock().unwrap();
+            if st[1] != DeviceStatus::Unavailable {
+                st[1] = DeviceStatus::Unavailable;
+            }
+        }
+        return;
+    };
+    let Ok(settings) = read_hw(&kb) else {
+        return;
+    };
+    if !still_current() {
+        return;
+    }
+    *ctx.hw.lock().unwrap() = Some(settings);
+    let mut st = ctx.states.lock().unwrap();
+    if matches!(
+        st[1],
+        DeviceStatus::Unknown | DeviceStatus::Unavailable | DeviceStatus::Failed
+    ) {
+        st[1] = DeviceStatus::Ready;
+    }
+}
 
 fn record(
     states: &DeviceStates,
@@ -59,7 +329,17 @@ fn tracked(
 }
 struct Output {
     name: String,
+    reconnect: bool,
+    in_sync: Option<Arc<AtomicBool>>,
     send: SendFrame,
+}
+
+impl Output {
+    fn still_in_sync(&self) -> bool {
+        self.in_sync
+            .as_ref()
+            .is_none_or(|flag| flag.load(Ordering::Acquire))
+    }
 }
 
 // Sample both ends of the fade even at maximum speed. Derive deadlines from
@@ -87,6 +367,7 @@ fn play(
     play_with_retries(
         Targets {
             keyboard: false,
+            logitech: false,
             memory: false,
             strips: true,
             header: 0,
@@ -94,16 +375,17 @@ fn play(
         },
         effect,
         active,
+        None,
         &[],
         |req, _| {
-            let mut slot_notes: [Option<String>; 3] = [None, None, None];
+            let mut slot_notes: [Option<String>; SLOTS] = Default::default();
             for (slot, note) in initial_notes
                 .take()
                 .unwrap_or_default()
                 .into_iter()
                 .enumerate()
             {
-                if slot < 3 {
+                if slot < SLOTS {
                     slot_notes[slot] = Some(note);
                 }
             }
@@ -117,6 +399,7 @@ fn play(
                 slot_notes,
                 retry: Targets {
                     keyboard: false,
+                    logitech: false,
                     memory: false,
                     strips: false,
                     ..req
@@ -137,21 +420,42 @@ fn memory_frame(effect: Effect, leds: usize, phase: f32) -> Vec<dram::Color> {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    Ready,
+    Unavailable,
+    Skipped,
+}
+
 fn probe_devices(
     active: &AtomicBool,
     states: &DeviceStates,
-    mut discover: impl FnMut(usize) -> io::Result<()>,
+    slots: &[usize],
+    previous: [DeviceStatus; SLOTS],
+    mut discover: impl FnMut(usize) -> ProbeOutcome,
 ) {
-    for i in 0..3 {
+    let mut probed = [false; SLOTS];
+    for &i in slots {
         if !active.load(Ordering::Acquire) {
             break;
         }
-        let result = discover(i);
-        states.lock().unwrap()[i] = if result.is_ok() {
-            DeviceStatus::Ready
-        } else {
-            DeviceStatus::Unavailable
-        };
+        probed[i] = true;
+        match discover(i) {
+            ProbeOutcome::Ready => states.lock().unwrap()[i] = DeviceStatus::Ready,
+            ProbeOutcome::Unavailable => states.lock().unwrap()[i] = DeviceStatus::Unavailable,
+            ProbeOutcome::Skipped => {
+                let mut st = states.lock().unwrap();
+                if st[i] == DeviceStatus::Pending {
+                    st[i] = previous[i];
+                }
+            }
+        }
+    }
+    let mut st = states.lock().unwrap();
+    for &i in slots {
+        if !probed[i] && st[i] == DeviceStatus::Pending {
+            st[i] = previous[i];
+        }
     }
 }
 
@@ -171,7 +475,18 @@ fn sleep_active(total: Duration, active: &AtomicBool) {
         if remain.is_zero() {
             break;
         }
-        thread::sleep(remain.min(Duration::from_millis(100)));
+        thread::sleep(remain.min(Duration::from_millis(25)));
+    }
+}
+
+fn sleep_until_frame(total: Duration, active: &AtomicBool, outputs: &[(usize, Output)]) {
+    let deadline = Instant::now() + total;
+    while active.load(Ordering::Acquire) && outputs.iter().all(|(_, o)| o.still_in_sync()) {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        thread::sleep(remain.min(Duration::from_millis(20)));
     }
 }
 
@@ -197,30 +512,47 @@ fn fill_pixels(pixels: &mut [u32], effect: Effect, phase: f32) {
     }
 }
 
-fn collect_notes(slot_notes: &[Option<String>; 3]) -> Vec<String> {
+fn collect_notes(slot_notes: &[Option<String>; SLOTS]) -> Vec<String> {
     slot_notes.iter().flatten().cloned().collect()
 }
 
-fn join_notes(slot_notes: &[Option<String>; 3]) -> String {
+fn join_notes(slot_notes: &[Option<String>; SLOTS]) -> String {
     collect_notes(slot_notes).join(" · ")
 }
 
-fn target_slots(targets: Targets) -> [bool; 3] {
-    [targets.strips, targets.keyboard, targets.memory]
+fn target_slots(targets: Targets) -> [bool; SLOTS] {
+    [
+        targets.strips,
+        targets.keyboard,
+        targets.memory,
+        targets.logitech,
+    ]
 }
 
 fn set_target_slot(targets: &mut Targets, slot: usize, value: bool) {
     match slot {
         0 => targets.strips = value,
         1 => targets.keyboard = value,
-        _ => targets.memory = value,
+        2 => targets.memory = value,
+        _ => targets.logitech = value,
     }
 }
 
 struct Attempt {
     outputs: Vec<(usize, Output)>,
-    slot_notes: [Option<String>; 3],
+    slot_notes: [Option<String>; SLOTS],
     retry: Targets,
+}
+
+struct SyncPeripheralHandles {
+    cherry_in_sync: Arc<AtomicBool>,
+    cherry_handle_held: Arc<AtomicUsize>,
+    cherry_hw_lock: Arc<Mutex<()>>,
+    cherry_hw: CherryHwState,
+    logitech_in_sync: Arc<AtomicBool>,
+    logitech_handle_held: Arc<AtomicUsize>,
+    logitech_hw_lock: Arc<Mutex<()>>,
+    logitech_hw: LogitechHwState,
 }
 
 fn open_targets(
@@ -228,18 +560,33 @@ fn open_targets(
     effect: Effect,
     active: &AtomicBool,
     states: &DeviceStates,
+    peripherals: &SyncPeripheralHandles,
 ) -> Attempt {
     let mut outputs = Vec::new();
-    let mut slot_notes: [Option<String>; 3] = [None, None, None];
+    let mut slot_notes: [Option<String>; SLOTS] = Default::default();
     let mut retry = Targets {
         keyboard: false,
+        logitech: false,
         memory: false,
         strips: false,
         ..targets
     };
-    for (i, selected) in target_slots(targets).into_iter().enumerate() {
-        if selected {
-            states.lock().unwrap()[i] = DeviceStatus::Pending;
+    let is_active = active.load(Ordering::Acquire);
+    let run_strips = targets.strips && is_active;
+    let run_cherry =
+        targets.keyboard && is_active && peripherals.cherry_in_sync.load(Ordering::Acquire);
+    let run_memory = targets.memory && is_active;
+    let run_logitech =
+        targets.logitech && is_active && peripherals.logitech_in_sync.load(Ordering::Acquire);
+    {
+        let mut st = states.lock().unwrap();
+        for (i, mark) in [run_strips, run_cherry, run_memory, run_logitech]
+            .into_iter()
+            .enumerate()
+        {
+            if mark {
+                st[i] = DeviceStatus::Pending;
+            }
         }
     }
     let sent = if effect.animated() {
@@ -247,41 +594,143 @@ fn open_targets(
     } else {
         DeviceStatus::Sent
     };
-    if targets.keyboard && active.load(Ordering::Acquire) {
+    if run_cherry && active.load(Ordering::Acquire) {
         if effect.streams_color() {
-            match Keyboard::open() {
-                Ok(keyboard) => outputs.push((
-                    1,
-                    Output {
-                        name: "CHERRY".into(),
-                        send: tracked(states, 1, sent, move |pixels, _| keyboard.show(pixels[0])),
-                    },
-                )),
-                Err(e) => {
-                    states.lock().unwrap()[1] = DeviceStatus::Failed;
-                    slot_notes[1] = Some(format!("CHERRY 未确认。{e}"));
-                    retry.keyboard = true;
+            wait_until_zero(
+                &peripherals.cherry_handle_held,
+                active,
+                Duration::from_secs(2),
+            );
+            let _hw_lock = peripherals.cherry_hw_lock.lock().unwrap();
+            if active.load(Ordering::Acquire) && peripherals.cherry_in_sync.load(Ordering::Acquire)
+            {
+                let guard = CountGuard::acquire(&peripherals.cherry_handle_held);
+                match Keyboard::open() {
+                    Ok(keyboard) => {
+                        let leased = LeasedDevice {
+                            dev: keyboard,
+                            _guard: guard,
+                        };
+                        if peripherals.cherry_in_sync.load(Ordering::Acquire) {
+                            let in_sync = peripherals.cherry_in_sync.clone();
+                            let in_sync_check = in_sync.clone();
+                            let states_ref = states.clone();
+                            let hw_ref = peripherals.cherry_hw.clone();
+                            let mut hw_synced = false;
+                            outputs.push((
+                                1,
+                                Output {
+                                    name: "CHERRY".into(),
+                                    reconnect: true,
+                                    in_sync: Some(in_sync),
+                                    send: Box::new(move |pixels, _| {
+                                        if !in_sync_check.load(Ordering::Acquire) {
+                                            return Err(io::Error::new(
+                                                io::ErrorKind::Interrupted,
+                                                "已切换为独立灯效",
+                                            ));
+                                        }
+                                        let res = leased.dev.show(pixels[0]);
+                                        if res.is_ok() && !hw_synced {
+                                            if let Ok(settings) = leased.dev.settings() {
+                                                *hw_ref.lock().unwrap() = Some(settings);
+                                            }
+                                            hw_synced = true;
+                                        } else if res.is_err() {
+                                            if in_sync_check.load(Ordering::Acquire) {
+                                                let conn = Keyboard::connected();
+                                                *hw_ref.lock().unwrap() = None;
+                                                states_ref.lock().unwrap()[1] = if conn {
+                                                    DeviceStatus::Failed
+                                                } else {
+                                                    DeviceStatus::Unavailable
+                                                };
+                                            }
+                                            return res;
+                                        }
+                                        record(&states_ref, 1, sent, res)
+                                    }),
+                                },
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        drop(guard);
+                        if peripherals.cherry_in_sync.load(Ordering::Acquire) {
+                            let conn = Keyboard::connected();
+                            if !conn {
+                                *peripherals.cherry_hw.lock().unwrap() = None;
+                            }
+                            states.lock().unwrap()[1] = if conn {
+                                DeviceStatus::Failed
+                            } else {
+                                DeviceStatus::Unavailable
+                            };
+                            slot_notes[1] = Some(format!("CHERRY 未确认。{e}"));
+                            retry.keyboard = true;
+                        }
+                    }
                 }
             }
         } else if let Some(mode) = effect.keyboard_mode() {
-            match record(
-                states,
-                1,
-                DeviceStatus::Verified,
-                rgb::set_keyboard(mode, effect.color, effect.brightness, effect.speed),
-            ) {
-                Ok(()) => slot_notes[1] = Some("CHERRY 已响应".into()),
-                Err(e) => {
-                    slot_notes[1] = Some(format!("CHERRY 未确认。{e}"));
-                    retry.keyboard = true;
+            wait_until_zero(
+                &peripherals.cherry_handle_held,
+                active,
+                Duration::from_secs(2),
+            );
+            let _hw_lock = peripherals.cherry_hw_lock.lock().unwrap();
+            if active.load(Ordering::Acquire) && peripherals.cherry_in_sync.load(Ordering::Acquire)
+            {
+                let guard = CountGuard::acquire(&peripherals.cherry_handle_held);
+                let res = Keyboard::open().and_then(|keyboard| {
+                    let leased = LeasedDevice {
+                        dev: keyboard,
+                        _guard: guard,
+                    };
+                    if !peripherals.cherry_in_sync.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "已切换为独立灯效",
+                        ));
+                    }
+                    leased
+                        .dev
+                        .set(mode, effect.color, effect.brightness, effect.speed)?;
+                    let settings = leased.dev.settings().ok();
+                    Ok(settings)
+                });
+                if peripherals.cherry_in_sync.load(Ordering::Acquire) {
+                    match res {
+                        Ok(settings) => {
+                            if let Some(settings) = settings {
+                                *peripherals.cherry_hw.lock().unwrap() = Some(settings);
+                            }
+                            states.lock().unwrap()[1] = DeviceStatus::Verified;
+                            slot_notes[1] = Some("CHERRY 已响应".into());
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            let conn = Keyboard::connected();
+                            if !conn {
+                                *peripherals.cherry_hw.lock().unwrap() = None;
+                            }
+                            states.lock().unwrap()[1] = if conn {
+                                DeviceStatus::Failed
+                            } else {
+                                DeviceStatus::Unavailable
+                            };
+                            slot_notes[1] = Some(format!("CHERRY 未确认。{e}"));
+                            retry.keyboard = true;
+                        }
+                    }
                 }
             }
-        } else {
+        } else if peripherals.cherry_in_sync.load(Ordering::Acquire) {
             states.lock().unwrap()[1] = DeviceStatus::Skipped;
             slot_notes[1] = Some("CHERRY 不支持此灯效，已跳过".into());
         }
     }
-    if targets.strips && active.load(Ordering::Acquire) {
+    if run_strips && active.load(Ordering::Acquire) {
         match Board::open() {
             Ok(mut board) => outputs.push((
                 0,
@@ -291,6 +740,8 @@ fn open_targets(
                     } else {
                         format!("ARGB {}", targets.header)
                     },
+                    reconnect: false,
+                    in_sync: None,
                     send: tracked(states, 0, sent, move |pixels, _| {
                         show(&mut board, targets, pixels)
                     }),
@@ -303,7 +754,7 @@ fn open_targets(
             }
         }
     }
-    if targets.memory && active.load(Ordering::Acquire) {
+    if run_memory && active.load(Ordering::Acquire) {
         if !effect.supports_memory() {
             states.lock().unwrap()[2] = DeviceStatus::Skipped;
             slot_notes[2] = Some("内存不支持此灯效，已跳过".into());
@@ -317,6 +768,8 @@ fn open_targets(
                             2,
                             Output {
                                 name,
+                                reconnect: false,
+                                in_sync: None,
                                 send: tracked(states, 2, sent, move |_, phase| {
                                     // Use the shared clock but the DIMM's own LED count:
                                     // ARGB length must not collapse or stretch its rainbow.
@@ -347,6 +800,94 @@ fn open_targets(
             }
         }
     }
+    if run_logitech && active.load(Ordering::Acquire) {
+        if !effect.supports_logitech() {
+            if peripherals.logitech_in_sync.load(Ordering::Acquire) {
+                states.lock().unwrap()[3] = DeviceStatus::Skipped;
+                slot_notes[3] = Some("PRO X TKL RAPID 不支持此灯效，已跳过".into());
+            }
+        } else {
+            wait_until_zero(
+                &peripherals.logitech_handle_held,
+                active,
+                Duration::from_secs(2),
+            );
+            let _hw_lock = peripherals.logitech_hw_lock.lock().unwrap();
+            if active.load(Ordering::Acquire)
+                && peripherals.logitech_in_sync.load(Ordering::Acquire)
+            {
+                let guard = CountGuard::acquire(&peripherals.logitech_handle_held);
+                match LogitechProXRapid::open() {
+                    Ok(kb) => {
+                        let mut leased = LeasedDevice {
+                            dev: kb,
+                            _guard: guard,
+                        };
+                        if peripherals.logitech_in_sync.load(Ordering::Acquire) {
+                            let in_sync = peripherals.logitech_in_sync.clone();
+                            let in_sync_check = in_sync.clone();
+                            let states_ref = states.clone();
+                            let hw_ref = peripherals.logitech_hw.clone();
+                            let mut hw_synced = false;
+                            outputs.push((
+                                3,
+                                Output {
+                                    name: "PRO X TKL RAPID".into(),
+                                    reconnect: true,
+                                    in_sync: Some(in_sync),
+                                    send: Box::new(move |_, phase| {
+                                        if !in_sync_check.load(Ordering::Acquire) {
+                                            return Err(io::Error::new(
+                                                io::ErrorKind::Interrupted,
+                                                "已切换为独立灯效",
+                                            ));
+                                        }
+                                        let frame = effect.logitech_frame(phase);
+                                        let res = leased.dev.show_keys(&frame).map(|_| ());
+                                        if res.is_ok() && !hw_synced {
+                                            if let Ok(state) = leased.dev.hardware_state() {
+                                                *hw_ref.lock().unwrap() = Some(state);
+                                            }
+                                            hw_synced = true;
+                                        } else if res.is_err() {
+                                            if in_sync_check.load(Ordering::Acquire) {
+                                                let conn = LogitechProXRapid::connected();
+                                                *hw_ref.lock().unwrap() = None;
+                                                states_ref.lock().unwrap()[3] = if conn {
+                                                    DeviceStatus::Failed
+                                                } else {
+                                                    DeviceStatus::Unavailable
+                                                };
+                                            }
+                                            return res;
+                                        }
+                                        record(&states_ref, 3, sent, res)
+                                    }),
+                                },
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        drop(guard);
+                        if peripherals.logitech_in_sync.load(Ordering::Acquire) {
+                            let conn = e.kind() != io::ErrorKind::NotFound
+                                && LogitechProXRapid::connected();
+                            if !conn {
+                                *peripherals.logitech_hw.lock().unwrap() = None;
+                            }
+                            states.lock().unwrap()[3] = if conn {
+                                DeviceStatus::Failed
+                            } else {
+                                DeviceStatus::Unavailable
+                            };
+                            slot_notes[3] = Some(format!("PRO X TKL RAPID 未确认。{e}"));
+                            retry.logitech = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
     Attempt {
         outputs,
         slot_notes,
@@ -354,10 +895,35 @@ fn open_targets(
     }
 }
 
+fn next_retry_delay(
+    delays: &mut impl Iterator<Item = Duration>,
+    remaining: Targets,
+    effect: Effect,
+) -> Option<Duration> {
+    if !remaining.any() {
+        return None;
+    }
+    delays.next().or_else(|| {
+        (remaining.logitech || (remaining.keyboard && effect.streams_color()))
+            .then_some(Duration::from_secs(2))
+    })
+}
+
+fn clear_detached_targets(remaining: &mut Targets, sync_flags: Option<(&AtomicBool, &AtomicBool)>) {
+    if let Some((cherry_in_sync, logi_in_sync)) = sync_flags {
+        if !cherry_in_sync.load(Ordering::Acquire) {
+            remaining.keyboard = false;
+        }
+        if !logi_in_sync.load(Ordering::Acquire) {
+            remaining.logitech = false;
+        }
+    }
+}
+
 fn merge_attempt(
     attempted: Targets,
     mut res: Attempt,
-    slot_notes: &mut [Option<String>; 3],
+    slot_notes: &mut [Option<String>; SLOTS],
     outputs: &mut Vec<(usize, Output)>,
     remaining: &mut Targets,
 ) {
@@ -374,12 +940,13 @@ fn play_with_retries(
     targets: Targets,
     effect: Effect,
     active: &AtomicBool,
+    sync_flags: Option<(&AtomicBool, &AtomicBool)>,
     retry_delays: &[Duration],
     mut open: impl FnMut(Targets, &AtomicBool) -> Attempt,
     mut live: impl FnMut(String),
 ) -> String {
     let mut remaining = targets;
-    let mut slot_notes: [Option<String>; 3] = [None, None, None];
+    let mut slot_notes: [Option<String>; SLOTS] = Default::default();
     let mut outputs: Vec<(usize, Output)> = Vec::new();
     let mut delays = retry_delays.iter().copied();
     let initial = open(remaining, active);
@@ -399,8 +966,12 @@ fn play_with_retries(
                 if !active.load(Ordering::Acquire) {
                     break;
                 }
+                if !out.still_in_sync() {
+                    continue;
+                }
                 match (out.send)(&pixels, 0.) {
                     Ok(()) => slot_notes[slot] = Some(format!("{} 已发送", out.name)),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) => {
                         slot_notes[slot] = Some(format!("{} 未完成。{e}", out.name));
                         set_target_slot(&mut remaining, slot, true);
@@ -412,6 +983,7 @@ fn play_with_retries(
                 notes.push("已停止发送，灯光可能保留最后一帧".into());
                 return notes.join(" · ");
             }
+            clear_detached_targets(&mut remaining, sync_flags);
             let summary = join_notes(&slot_notes);
             if !remaining.any() {
                 return summary;
@@ -426,6 +998,10 @@ fn play_with_retries(
                 notes.push("已停止发送，灯光可能保留最后一帧".into());
                 return notes.join(" · ");
             }
+            clear_detached_targets(&mut remaining, sync_flags);
+            if !remaining.any() {
+                return join_notes(&slot_notes);
+            }
             let attempted = remaining;
             let res = open(attempted, active);
             merge_attempt(
@@ -438,16 +1014,27 @@ fn play_with_retries(
         }
     }
 
-    let mut next_retry = remaining
-        .any()
-        .then(|| delays.next())
-        .flatten()
-        .map(|d| Instant::now() + d);
+    clear_detached_targets(&mut remaining, sync_flags);
+    let mut next_retry =
+        next_retry_delay(&mut delays, remaining, effect).map(|d| Instant::now() + d);
     let mut pixels = vec![0; usize::from(targets.leds.max(1))];
     let mut previous = None;
     let mut status_dirty = true;
     let start = Instant::now();
     while active.load(Ordering::Acquire) {
+        // Evict detached peripherals BEFORE any frame-skip check so standalone
+        // commands or Release can reclaim the USB Lease immediately even during
+        // slow breathing extrema or brightness == 0.
+        let before_evict = outputs.len();
+        outputs.retain(|(_, out)| out.still_in_sync());
+        if outputs.len() != before_evict {
+            status_dirty = true;
+        }
+        clear_detached_targets(&mut remaining, sync_flags);
+        if !remaining.any() {
+            next_retry = None;
+        }
+
         if remaining.any() && next_retry.is_some_and(|t| Instant::now() >= t) {
             let attempted = remaining;
             let res = open(attempted, active);
@@ -458,11 +1045,9 @@ fn play_with_retries(
                 &mut outputs,
                 &mut remaining,
             );
-            next_retry = remaining
-                .any()
-                .then(|| delays.next())
-                .flatten()
-                .map(|d| Instant::now() + d);
+            clear_detached_targets(&mut remaining, sync_flags);
+            next_retry =
+                next_retry_delay(&mut delays, remaining, effect).map(|d| Instant::now() + d);
             previous = None;
             status_dirty = true;
         }
@@ -480,7 +1065,7 @@ fn play_with_retries(
         let (phase, next) = tick(effect, start.elapsed().as_millis() as u64);
         let color = effect.color_at_phase(0., phase);
         if effect.streams_color() && previous == Some(color) {
-            thread::sleep(next.saturating_sub(start.elapsed()));
+            sleep_until_frame(next.saturating_sub(start.elapsed()), active, &outputs);
             continue;
         }
         fill_pixels(&mut pixels, effect, phase);
@@ -489,14 +1074,30 @@ fn play_with_retries(
             if !active.load(Ordering::Acquire) {
                 return true;
             }
+            if !output.still_in_sync() {
+                return false;
+            }
             if let Err(e) = (output.send)(&pixels, phase) {
-                slot_notes[*slot] = Some(format!("{} 未完成。{e}", output.name));
+                if e.kind() != io::ErrorKind::Interrupted {
+                    if output.reconnect && output.still_in_sync() {
+                        slot_notes[*slot] =
+                            Some(format!("{} 已断开，重连后将自动恢复", output.name));
+                        set_target_slot(&mut remaining, *slot, true);
+                        next_retry = Some(Instant::now() + Duration::from_secs(2));
+                    } else if output.still_in_sync() {
+                        slot_notes[*slot] = Some(format!("{} 未完成。{e}", output.name));
+                    }
+                }
                 return false;
             }
             true
         });
         if !active.load(Ordering::Acquire) {
             break;
+        }
+        clear_detached_targets(&mut remaining, sync_flags);
+        if !remaining.any() {
+            next_retry = None;
         }
         if outputs.is_empty() {
             status_dirty = true;
@@ -517,7 +1118,7 @@ fn play_with_retries(
             status_dirty = false;
         }
         previous = Some(color);
-        thread::sleep(next.saturating_sub(start.elapsed()));
+        sleep_until_frame(next.saturating_sub(start.elapsed()), active, &outputs);
     }
     let mut notes = collect_notes(&slot_notes);
     if !active.load(Ordering::Acquire) {
@@ -531,14 +1132,16 @@ fn run(
     effect: Effect,
     active: &AtomicBool,
     states: &DeviceStates,
+    peripherals: &SyncPeripheralHandles,
     live: impl FnMut(String),
 ) -> String {
     play_with_retries(
         targets,
         effect,
         active,
+        Some((&peripherals.cherry_in_sync, &peripherals.logitech_in_sync)),
         &[],
-        |t, active| open_targets(t, effect, active, states),
+        |t, active| open_targets(t, effect, active, states, peripherals),
         live,
     )
 }
@@ -548,16 +1151,330 @@ fn run_startup(
     effect: Effect,
     active: &AtomicBool,
     states: &DeviceStates,
+    peripherals: &SyncPeripheralHandles,
     live: impl FnMut(String),
 ) -> String {
     play_with_retries(
         targets,
         effect,
         active,
+        Some((&peripherals.cherry_in_sync, &peripherals.logitech_in_sync)),
         &STARTUP_RETRY_DELAYS,
-        |t, active| open_targets(t, effect, active, states),
+        |t, active| open_targets(t, effect, active, states, peripherals),
         live,
     )
+}
+
+struct StandaloneDevice<'a, H> {
+    states: &'a DeviceStates,
+    hw: &'a Mutex<Option<H>>,
+    hw_lock: &'a Mutex<()>,
+    handle_held: &'a Arc<AtomicUsize>,
+}
+
+fn run_cherry_standalone(
+    cfg: CherryConfig,
+    active: &AtomicBool,
+    dev: &StandaloneDevice<'_, KeyboardSettings>,
+    mut live: impl FnMut(String),
+) -> String {
+    let states = dev.states;
+    let hw = dev.hw;
+    let hw_lock = dev.hw_lock;
+    let handle_held = dev.handle_held;
+    states.lock().unwrap()[1] = DeviceStatus::Pending;
+    let keyboard = match LeasedDevice::open(handle_held, hw_lock, active, Keyboard::open) {
+        Ok(kb) => kb,
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => return "已停止发送".into(),
+        Err(e) => {
+            let conn = Keyboard::connected();
+            if !conn {
+                *hw.lock().unwrap() = None;
+            }
+            states.lock().unwrap()[1] = if conn {
+                DeviceStatus::Failed
+            } else {
+                DeviceStatus::Unavailable
+            };
+            return format!("CHERRY 未确认。{e}");
+        }
+    };
+
+    match cfg {
+        CherryConfig::PerKey { paint, brightness } => {
+            let colors = match CherryConfig::per_key_colors(&paint, brightness) {
+                Ok(c) => c,
+                Err(e) => {
+                    states.lock().unwrap()[1] = DeviceStatus::Failed;
+                    return format!("CHERRY 逐键配色无效。{e}");
+                }
+            };
+            if !active.load(Ordering::Acquire) {
+                return "已停止发送".into();
+            }
+            match record(
+                states,
+                1,
+                DeviceStatus::Verified,
+                keyboard.dev.show_keys(&colors),
+            ) {
+                Ok(()) => {
+                    if let Ok(settings) = keyboard.dev.settings() {
+                        *hw.lock().unwrap() = Some(settings);
+                    }
+                    "已发送 87 键配色，CHERRY 已确认逐键模式".into()
+                }
+                Err(e) => {
+                    if !Keyboard::connected() {
+                        *hw.lock().unwrap() = None;
+                        states.lock().unwrap()[1] = DeviceStatus::Unavailable;
+                    }
+                    format!("逐键配色未完成。{e}")
+                }
+            }
+        }
+        CherryConfig::Effect(effect) if effect.streams_color() => {
+            let mut kb = Some(keyboard);
+            let mut previous = None;
+            let mut started_note = false;
+            let mut hw_synced = false;
+            let start = Instant::now();
+            while active.load(Ordering::Acquire) {
+                if kb.is_none() {
+                    match LeasedDevice::open(handle_held, hw_lock, active, Keyboard::open) {
+                        Ok(reopened) => {
+                            kb = Some(reopened);
+                            previous = None;
+                            started_note = false;
+                            hw_synced = false;
+                        }
+                        Err(_) => {
+                            sleep_active(Duration::from_secs(1), active);
+                            continue;
+                        }
+                    }
+                }
+                let (phase, next) = tick(effect, start.elapsed().as_millis() as u64);
+                let color = effect.color_at_phase(0., phase);
+                if previous != Some(color) {
+                    if kb.as_ref().unwrap().dev.show(color).is_err() {
+                        kb = None;
+                        let conn = Keyboard::connected();
+                        *hw.lock().unwrap() = None;
+                        states.lock().unwrap()[1] = if conn {
+                            DeviceStatus::Failed
+                        } else {
+                            DeviceStatus::Unavailable
+                        };
+                        live("CHERRY 已断开，重连后将自动恢复".into());
+                        sleep_active(Duration::from_secs(1), active);
+                        continue;
+                    }
+                    previous = Some(color);
+                }
+                states.lock().unwrap()[1] = DeviceStatus::Playing;
+                if !hw_synced {
+                    if let Ok(settings) = kb.as_ref().unwrap().dev.settings() {
+                        *hw.lock().unwrap() = Some(settings);
+                    }
+                    hw_synced = true;
+                }
+                if !started_note {
+                    live(format!("CHERRY 正在播放{}", effect_label(effect.mode)));
+                    started_note = true;
+                }
+                let remain = next.saturating_sub(start.elapsed());
+                if !remain.is_zero() {
+                    sleep_active(remain, active);
+                }
+            }
+            "已停止发送，灯光可能保留最后一帧".into()
+        }
+        CherryConfig::Effect(effect) => {
+            let Some(mode) = effect.keyboard_mode() else {
+                states.lock().unwrap()[1] = DeviceStatus::Skipped;
+                return "CHERRY 不支持此灯效".into();
+            };
+            let res = keyboard
+                .dev
+                .set(mode, effect.color, effect.brightness, effect.speed);
+            match record(states, 1, DeviceStatus::Verified, res) {
+                Ok(()) => {
+                    if let Ok(settings) = keyboard.dev.settings() {
+                        *hw.lock().unwrap() = Some(settings);
+                    }
+                    "CHERRY 独立灯效已应用".into()
+                }
+                Err(e) => {
+                    if !Keyboard::connected() {
+                        *hw.lock().unwrap() = None;
+                        states.lock().unwrap()[1] = DeviceStatus::Unavailable;
+                    }
+                    format!("CHERRY 未完成。{e}")
+                }
+            }
+        }
+    }
+}
+
+fn run_logitech_standalone(
+    cfg: LogitechConfig,
+    active: &AtomicBool,
+    dev: &StandaloneDevice<'_, HardwareState>,
+    retry_delays: &[Duration],
+    mut live: impl FnMut(String),
+) -> String {
+    let states = dev.states;
+    let hw = dev.hw;
+    let hw_lock = dev.hw_lock;
+    let handle_held = dev.handle_held;
+    states.lock().unwrap()[3] = DeviceStatus::Pending;
+    let keep_waiting_animated =
+        !retry_delays.is_empty() && matches!(cfg, LogitechConfig::Effect(e) if e.animated());
+    let mut delays = retry_delays.iter().copied();
+    let mut kb = loop {
+        if !active.load(Ordering::Acquire) {
+            return "已停止发送，灯光可能保留最后一帧".into();
+        }
+        match LeasedDevice::open(handle_held, hw_lock, active, LogitechProXRapid::open) {
+            Ok(kb) => break kb,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                return "已停止发送，灯光可能保留最后一帧".into();
+            }
+            Err(e) => {
+                let conn = e.kind() != io::ErrorKind::NotFound && LogitechProXRapid::connected();
+                if !conn {
+                    *hw.lock().unwrap() = None;
+                }
+                states.lock().unwrap()[3] = if conn {
+                    DeviceStatus::Failed
+                } else {
+                    DeviceStatus::Unavailable
+                };
+                let msg = format!("PRO X TKL RAPID 未确认。{e}");
+                let Some(delay) = delays
+                    .next()
+                    .or_else(|| keep_waiting_animated.then_some(Duration::from_secs(2)))
+                else {
+                    return msg;
+                };
+                live(msg);
+                sleep_active(delay, active);
+            }
+        }
+    };
+
+    match cfg {
+        LogitechConfig::PerKey { paint, brightness } => {
+            let colors = match LogitechConfig::per_key_colors(&paint, brightness) {
+                Ok(c) => c,
+                Err(e) => {
+                    states.lock().unwrap()[3] = DeviceStatus::Failed;
+                    return format!("PRO X TKL RAPID 逐键配色无效。{e}");
+                }
+            };
+            match record(
+                states,
+                3,
+                DeviceStatus::Sent,
+                kb.dev.show_keys(&colors).map(|_| ()),
+            ) {
+                Ok(()) => {
+                    if let Ok(state) = kb.dev.hardware_state() {
+                        *hw.lock().unwrap() = Some(state);
+                    }
+                    format!("已应用 {PRO_X_RAPID_KEYS} 键配色到 PRO X TKL RAPID")
+                }
+                Err(e) => {
+                    if !LogitechProXRapid::connected() {
+                        *hw.lock().unwrap() = None;
+                        states.lock().unwrap()[3] = DeviceStatus::Unavailable;
+                    }
+                    format!("PRO X TKL RAPID 逐键配色未完成。{e}")
+                }
+            }
+        }
+        LogitechConfig::Effect(effect) if !effect.animated() => {
+            let frame = effect.logitech_frame(0.);
+            match record(
+                states,
+                3,
+                DeviceStatus::Sent,
+                kb.dev.show_keys(&frame).map(|_| ()),
+            ) {
+                Ok(()) => {
+                    if let Ok(state) = kb.dev.hardware_state() {
+                        *hw.lock().unwrap() = Some(state);
+                    }
+                    "PRO X TKL RAPID 独立灯效已应用".into()
+                }
+                Err(e) => {
+                    if !LogitechProXRapid::connected() {
+                        *hw.lock().unwrap() = None;
+                        states.lock().unwrap()[3] = DeviceStatus::Unavailable;
+                    }
+                    format!("PRO X TKL RAPID 未完成。{e}")
+                }
+            }
+        }
+        LogitechConfig::Effect(effect) => {
+            let mut kb = Some(kb);
+            let mut started_note = false;
+            let mut hw_synced = false;
+            let start = Instant::now();
+            while active.load(Ordering::Acquire) {
+                if kb.is_none() {
+                    match LeasedDevice::open(handle_held, hw_lock, active, LogitechProXRapid::open)
+                    {
+                        Ok(reopened) => {
+                            kb = Some(reopened);
+                            started_note = false;
+                            hw_synced = false;
+                        }
+                        Err(_) => {
+                            sleep_active(Duration::from_secs(1), active);
+                            continue;
+                        }
+                    }
+                }
+                let (phase, next) = tick(effect, start.elapsed().as_millis() as u64);
+                let frame = effect.logitech_frame(phase);
+                let res = kb.as_mut().unwrap().dev.show_keys(&frame).map(|_| ());
+                if res.is_err() {
+                    kb = None;
+                    let conn = LogitechProXRapid::connected();
+                    *hw.lock().unwrap() = None;
+                    states.lock().unwrap()[3] = if conn {
+                        DeviceStatus::Failed
+                    } else {
+                        DeviceStatus::Unavailable
+                    };
+                    live("PRO X TKL RAPID 已断开，重连后将自动恢复".into());
+                    sleep_active(Duration::from_secs(1), active);
+                    continue;
+                }
+                states.lock().unwrap()[3] = DeviceStatus::Playing;
+                if !hw_synced {
+                    if let Ok(state) = kb.as_ref().unwrap().dev.hardware_state() {
+                        *hw.lock().unwrap() = Some(state);
+                    }
+                    hw_synced = true;
+                }
+                if !started_note {
+                    live(format!(
+                        "PRO X TKL RAPID 正在播放{}",
+                        effect_label(effect.mode)
+                    ));
+                    started_note = true;
+                }
+                let remain = next.saturating_sub(start.elapsed());
+                if !remain.is_zero() {
+                    sleep_active(remain, active);
+                }
+            }
+            "已停止发送，灯光可能保留最后一帧".into()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -570,35 +1487,275 @@ pub struct Player {
     devices: DeviceStates,
     probing: bool,
     job: Option<JoinHandle<()>>,
+    cherry_config_path: Option<PathBuf>,
+    cherry_config: Option<CherryConfig>,
+    cherry_config_save_failed: bool,
+    cherry_active: Arc<AtomicBool>,
+    cherry_note: Arc<Mutex<String>>,
+    cherry_job: Option<JoinHandle<()>>,
+    cherry_busy: Arc<AtomicUsize>,
+    cherry_in_sync: Arc<AtomicBool>,
+    cherry_handle_held: Arc<AtomicUsize>,
+    cherry_hw_lock: Arc<Mutex<()>>,
+    cherry_gen: Arc<AtomicU64>,
+    cherry_hw: CherryHwState,
+    logitech_config_path: Option<PathBuf>,
+    logitech_config: Option<LogitechConfig>,
+    logitech_config_save_failed: bool,
+    logitech_active: Arc<AtomicBool>,
+    logitech_note: Arc<Mutex<String>>,
+    logitech_job: Option<JoinHandle<()>>,
+    logitech_busy: Arc<AtomicUsize>,
+    logitech_in_sync: Arc<AtomicBool>,
+    logitech_handle_held: Arc<AtomicUsize>,
+    logitech_hw_lock: Arc<Mutex<()>>,
+    logitech_gen: Arc<AtomicU64>,
+    logitech_hw: LogitechHwState,
+    logitech_watch: Arc<Mutex<WatchPlan>>,
+    user_stopped_sync: bool,
+    user_stopped_logitech: bool,
+    watcher_active: Arc<AtomicBool>,
+    watcher_wake: Arc<(Mutex<WatchWake>, Condvar)>,
+    watcher: Option<JoinHandle<()>>,
 }
 
 impl Player {
     pub fn load(config_path: Option<PathBuf>) -> Self {
+        let cherry_config_path = config_path
+            .as_ref()
+            .map(|p| p.with_file_name("cherry-keyboard.json"));
+        let logitech_config_path = config_path
+            .as_ref()
+            .map(|p| p.with_file_name("logitech-keyboard.json"));
         let config = config_path.as_deref().and_then(lighting::load_config);
+        let cherry_config = cherry_config_path
+            .as_deref()
+            .and_then(lighting::load_cherry_config);
+        let logitech_config = logitech_config_path
+            .as_deref()
+            .and_then(lighting::load_logitech_config);
         let mut player = Self::default();
         player.config_path = config_path;
         player.config = config;
+        player.cherry_config_path = cherry_config_path;
+        player.cherry_config = cherry_config;
+        player.logitech_config_path = logitech_config_path;
+        player.logitech_config = logitech_config;
+        player.refresh_watch_plan();
         player
     }
 
-    pub fn apply_saved(&mut self) {
-        let Some(cfg) = self.config else {
-            return;
-        };
-        let _ = self.start(move |active, note, states| {
-            run_startup(cfg.targets, cfg.effect, active, states, |live| {
-                *note.lock().unwrap() = live
+    fn sync_peripherals(&self, targets: Targets) -> SyncPeripheralHandles {
+        self.cherry_in_sync
+            .store(targets.keyboard, Ordering::Release);
+        self.logitech_in_sync
+            .store(targets.logitech, Ordering::Release);
+        if targets.keyboard {
+            self.cherry_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        if targets.logitech {
+            self.logitech_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        SyncPeripheralHandles {
+            cherry_in_sync: self.cherry_in_sync.clone(),
+            cherry_handle_held: self.cherry_handle_held.clone(),
+            cherry_hw_lock: self.cherry_hw_lock.clone(),
+            cherry_hw: self.cherry_hw.clone(),
+            logitech_in_sync: self.logitech_in_sync.clone(),
+            logitech_handle_held: self.logitech_handle_held.clone(),
+            logitech_hw_lock: self.logitech_hw_lock.clone(),
+            logitech_hw: self.logitech_hw.clone(),
+        }
+    }
+
+    fn refresh_watch_plan(&self) {
+        let sync_owns = self.config.is_some_and(|c| c.targets.logitech);
+        let sync_static = self
+            .config
+            .filter(|c| c.targets.logitech && !c.effect.animated() && !self.user_stopped_sync)
+            .map(|c| c.effect);
+        let standalone_static = if !sync_owns && !self.user_stopped_logitech {
+            self.logitech_config.clone().filter(|cfg| match cfg {
+                LogitechConfig::PerKey { .. } => true,
+                LogitechConfig::Effect(e) => !e.animated(),
             })
-        });
+        } else {
+            None
+        };
+        *self.logitech_watch.lock().unwrap() = WatchPlan {
+            sync_static,
+            standalone_static,
+        };
+    }
+
+    /// Start background USB unplug/replug & hardware-state watcher (used by the Windows service).
+    /// Serializes auto-restore and hardware reads for each keyboard so replugs never race.
+    pub fn start_watcher(&mut self) {
+        if self.watcher.is_some() {
+            return;
+        }
+        self.watcher_active.store(true, Ordering::Release);
+        let active = self.watcher_active.clone();
+        let wake = self.watcher_wake.clone();
+        let logi_hw_lock = self.logitech_hw_lock.clone();
+        let logi_busy = self.logitech_busy.clone();
+        let logi_handle_held = self.logitech_handle_held.clone();
+        let logi_gen = self.logitech_gen.clone();
+        let watch = self.logitech_watch.clone();
+        let cherry_hw_lock = self.cherry_hw_lock.clone();
+        let cherry_busy = self.cherry_busy.clone();
+        let cherry_handle_held = self.cherry_handle_held.clone();
+        let cherry_gen = self.cherry_gen.clone();
+        let states = self.devices.clone();
+        let logi_hw = self.logitech_hw.clone();
+        let cherry_hw = self.cherry_hw.clone();
+        let logitech_note = self.logitech_note.clone();
+        self.watcher = Some(thread::spawn(move || {
+            let mut was_disconnected = false;
+            let mut cached_logitech: Option<CachedIndices> = None;
+            let logi_ctx = LogitechWatchCtx {
+                hw_lock: &logi_hw_lock,
+                busy: &logi_busy,
+                sync_held: &logi_handle_held,
+                epoch: &logi_gen,
+                plan: &watch,
+                states: &states,
+                hw: &logi_hw,
+                logitech_note: &logitech_note,
+            };
+            let cherry_ctx = CherryWatchCtx {
+                hw_lock: &cherry_hw_lock,
+                busy: &cherry_busy,
+                sync_held: &cherry_handle_held,
+                epoch: &cherry_gen,
+                states: &states,
+                hw: &cherry_hw,
+            };
+            while active.load(Ordering::Acquire) {
+                let (run_logi, run_cherry) = {
+                    let mut guard = wake.0.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_millis(1200);
+                    while !guard.logitech && !guard.cherry && active.load(Ordering::Acquire) {
+                        let remain = deadline.saturating_duration_since(Instant::now());
+                        if remain.is_zero() {
+                            break;
+                        }
+                        let (g, _) = wake.1.wait_timeout(guard, remain).unwrap();
+                        guard = g;
+                    }
+                    let explicit = guard.logitech || guard.cherry;
+                    let flags = if explicit {
+                        (guard.logitech, guard.cherry)
+                    } else {
+                        (true, true)
+                    };
+                    guard.logitech = false;
+                    guard.cherry = false;
+                    flags
+                };
+                if !active.load(Ordering::Acquire) {
+                    break;
+                }
+                if run_logi {
+                    let cached_cell = std::cell::Cell::new(cached_logitech);
+                    watcher_step(
+                        &logi_ctx,
+                        &mut was_disconnected,
+                        LogitechProXRapid::connected,
+                        || {
+                            let mut c = cached_cell.get();
+                            let res = LogitechProXRapid::poll_hardware_state(&mut c);
+                            cached_cell.set(c);
+                            res
+                        },
+                        |frame| {
+                            let mut kb = LogitechProXRapid::open()?;
+                            kb.show_keys(frame)?;
+                            cached_cell.set(Some(kb.cached_indices()));
+                            Ok(kb.hardware_state().unwrap_or(HardwareState {
+                                sw_controlled: true,
+                                sw_control_flags: 0x03,
+                                hardware_brightness: None,
+                            }))
+                        },
+                    );
+                    cached_logitech = if was_disconnected {
+                        None
+                    } else {
+                        cached_cell.get()
+                    };
+                }
+                if run_cherry && active.load(Ordering::Acquire) {
+                    cherry_watcher_step(&cherry_ctx, Keyboard::connected, Keyboard::open, |kb| {
+                        kb.settings()
+                    });
+                }
+            }
+        }));
+    }
+
+    pub fn apply_saved(&mut self) {
+        self.user_stopped_sync = false;
+        self.user_stopped_logitech = false;
+        self.refresh_watch_plan();
+        if let Some(cfg) = self.config {
+            let peripherals = self.sync_peripherals(cfg.targets);
+            let _ = self.start(move |active, note, states| {
+                run_startup(
+                    cfg.targets,
+                    cfg.effect,
+                    active,
+                    states,
+                    &peripherals,
+                    |live| *note.lock().unwrap() = live,
+                )
+            });
+        }
+        // Only auto-apply standalone Logitech lighting when sync does not already own it.
+        // CHERRY persists static/per-key lighting in hardware, so cherry-keyboard.json is never
+        // re-flashed on boot.
+        if !self.config.is_some_and(|c| c.targets.logitech)
+            && let Some(lcfg) = self.logitech_config.clone()
+        {
+            let hw = self.logitech_hw.clone();
+            let hw_lock = self.logitech_hw_lock.clone();
+            let handle_held = self.logitech_handle_held.clone();
+            let _ = self.start_logitech(
+                "正在应用到 PRO X TKL RAPID",
+                move |active, note, states| {
+                    let dev = StandaloneDevice {
+                        states,
+                        hw: &hw,
+                        hw_lock: &hw_lock,
+                        handle_held: &handle_held,
+                    };
+                    run_logitech_standalone(lcfg, active, &dev, &STARTUP_RETRY_DELAYS, |live| {
+                        *note.lock().unwrap() = live
+                    })
+                },
+            );
+        }
     }
 
     fn status(&self, note: String) -> Status {
+        let states = *self.devices.lock().unwrap();
         Status {
             running: self.job.is_some() && !self.probing,
             note,
-            devices: *self.devices.lock().unwrap(),
+            devices: [states[0], states[1], states[2]],
             config: self.config,
             config_save_failed: self.config_save_failed,
+            cherry_running: self.cherry_job.is_some(),
+            cherry_note: self.cherry_note.lock().unwrap().clone(),
+            cherry_config: self.cherry_config.clone(),
+            cherry_config_save_failed: self.cherry_config_save_failed,
+            cherry_hw: *self.cherry_hw.lock().unwrap(),
+            logitech_device: states[3],
+            logitech_running: self.logitech_job.is_some(),
+            logitech_note: self.logitech_note.lock().unwrap().clone(),
+            logitech_config: self.logitech_config.clone(),
+            logitech_config_save_failed: self.logitech_config_save_failed,
+            logitech_hw: *self.logitech_hw.lock().unwrap(),
         }
     }
 
@@ -608,52 +1765,284 @@ impl Player {
             Some(path) => lighting::save_config(path, &cfg).is_err(),
             None => false,
         };
+        self.refresh_watch_plan();
     }
 
-    fn start_probe(
-        &mut self,
-        discover: impl FnMut(usize) -> io::Result<()> + Send + 'static,
-    ) -> Status {
-        // 开机自动应用（尤其是静态灯效）往往在桌面端打开之前就已经结束并写入了结果或失败原因。
-        // 桌面首次连接服务会自动触发只读 Probe；如果 Probe 结束时直接把 note 置空，
-        // 会抹掉开机自动应用的最终状态与故障提示，因此这里先暂存原有 note 并在探测完成后恢复。
-        let previous_note = self.note.lock().unwrap().clone();
-        self.probing = true;
-        *self.devices.lock().unwrap() = [DeviceStatus::Pending; 3];
-        self.start(move |active, _, states| {
-            probe_devices(active, states, discover);
-            previous_note
-        })
+    fn save_cherry_config(&mut self, cfg: CherryConfig) {
+        self.cherry_config = Some(cfg.clone());
+        self.cherry_config_save_failed = match self.cherry_config_path.as_deref() {
+            Some(path) => lighting::save_cherry_config(path, &cfg).is_err(),
+            None => false,
+        };
     }
 
-    pub fn command(&mut self, command: Command) -> io::Result<Status> {
+    fn save_logitech_config(&mut self, cfg: LogitechConfig) {
+        self.logitech_config = Some(cfg.clone());
+        self.logitech_config_save_failed = match self.logitech_config_path.as_deref() {
+            Some(path) => lighting::save_logitech_config(path, &cfg).is_err(),
+            None => false,
+        };
+        self.refresh_watch_plan();
+    }
+
+    fn clear_logitech_config(&mut self) {
+        self.logitech_config = None;
+        self.logitech_config_save_failed = match self.logitech_config_path.as_deref() {
+            Some(path) => match fs::remove_file(path) {
+                Ok(()) => false,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            },
+            None => false,
+        };
+        self.refresh_watch_plan();
+    }
+
+    fn detach_cherry_from_sync(&mut self) {
+        self.cherry_in_sync.store(false, Ordering::Release);
+        self.cherry_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(mut cfg) = self.config
+            && cfg.targets.keyboard
+        {
+            cfg.targets.keyboard = false;
+            if cfg.targets.any() {
+                self.save_config(cfg);
+            } else {
+                self.config = None;
+                self.config_save_failed = match self.config_path.as_deref() {
+                    Some(path) => match fs::remove_file(path) {
+                        Ok(()) => false,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                        Err(_) => true,
+                    },
+                    None => false,
+                };
+                self.refresh_watch_plan();
+            }
+        }
+    }
+
+    fn detach_logitech_from_sync(&mut self) {
+        self.logitech_in_sync.store(false, Ordering::Release);
+        self.logitech_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(mut cfg) = self.config
+            && cfg.targets.logitech
+        {
+            cfg.targets.logitech = false;
+            if cfg.targets.any() {
+                self.save_config(cfg);
+            } else {
+                self.config = None;
+                self.config_save_failed = match self.config_path.as_deref() {
+                    Some(path) => match fs::remove_file(path) {
+                        Ok(()) => false,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                        Err(_) => true,
+                    },
+                    None => false,
+                };
+                self.refresh_watch_plan();
+            }
+        }
+    }
+
+    fn take_cherry_job(&mut self) -> Option<JoinHandle<()>> {
+        self.cherry_active.store(false, Ordering::Release);
+        self.cherry_gen.fetch_add(1, Ordering::AcqRel);
+        self.cherry_job.take()
+    }
+
+    fn take_logitech_job(&mut self) -> Option<JoinHandle<()>> {
+        self.logitech_active.store(false, Ordering::Release);
+        self.logitech_gen.fetch_add(1, Ordering::AcqRel);
+        self.logitech_job.take()
+    }
+
+    fn reap_finished(&mut self) {
         if self.job.as_ref().is_some_and(|job| job.is_finished()) {
             let failed = self.job.take().unwrap().join().is_err();
             self.probing = false;
             if failed {
                 *self.note.lock().unwrap() = "灯光线程意外退出".into();
-                for status in self.devices.lock().unwrap().iter_mut() {
+                let mut states = self.devices.lock().unwrap();
+                for (idx, status) in states.iter_mut().enumerate() {
+                    if idx == 1 && !self.cherry_in_sync.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if idx == 3 && !self.logitech_in_sync.load(Ordering::Acquire) {
+                        continue;
+                    }
                     if matches!(status, DeviceStatus::Playing | DeviceStatus::Pending) {
                         *status = DeviceStatus::Failed;
                     }
                 }
             }
         }
+        if self
+            .cherry_job
+            .as_ref()
+            .is_some_and(|job| job.is_finished())
+        {
+            let failed = self.cherry_job.take().unwrap().join().is_err();
+            if failed {
+                *self.cherry_note.lock().unwrap() = "CHERRY 灯光线程意外退出".into();
+                let mut states = self.devices.lock().unwrap();
+                if matches!(states[1], DeviceStatus::Playing | DeviceStatus::Pending) {
+                    states[1] = DeviceStatus::Failed;
+                }
+            }
+        }
+        if self
+            .logitech_job
+            .as_ref()
+            .is_some_and(|job| job.is_finished())
+        {
+            let failed = self.logitech_job.take().unwrap().join().is_err();
+            if failed {
+                *self.logitech_note.lock().unwrap() = "PRO X TKL RAPID 灯光线程意外退出".into();
+                let mut states = self.devices.lock().unwrap();
+                if matches!(states[3], DeviceStatus::Playing | DeviceStatus::Pending) {
+                    states[3] = DeviceStatus::Failed;
+                }
+            }
+        }
+    }
+
+    fn start_probe(
+        &mut self,
+        discover: impl FnMut(usize) -> ProbeOutcome + Send + 'static,
+    ) -> Status {
+        // 开机自动应用（尤其是静态灯效）往往在桌面端打开之前就已经结束并写入了结果或失败原因。
+        // 桌面首次连接服务会自动触发只读 Probe；如果 Probe 结束时直接把 note 置空，
+        // 会抹掉开机自动应用的最终状态与故障提示，因此这里先暂存原有 note 并在探测完成后恢复。
+        let previous_note = self.note.lock().unwrap().clone();
+        let probe_cherry =
+            self.cherry_job.is_none() && self.cherry_busy.load(Ordering::Acquire) == 0;
+        let probe_logitech =
+            self.logitech_job.is_none() && self.logitech_busy.load(Ordering::Acquire) == 0;
+        self.probing = true;
+        let mut slots = Vec::with_capacity(SLOTS);
+        let previous = {
+            let mut states = self.devices.lock().unwrap();
+            let prev = *states;
+            states[0] = DeviceStatus::Pending;
+            slots.push(0);
+            if probe_cherry {
+                states[1] = DeviceStatus::Pending;
+                slots.push(1);
+            }
+            states[2] = DeviceStatus::Pending;
+            slots.push(2);
+            if probe_logitech {
+                states[3] = DeviceStatus::Pending;
+                slots.push(3);
+            }
+            prev
+        };
+        self.start(move |active, _, states| {
+            probe_devices(active, states, &slots, previous, discover);
+            previous_note
+        })
+    }
+
+    pub fn command(&mut self, command: Command) -> io::Result<Status> {
+        self.reap_finished();
         match command {
             Command::Status => {}
             Command::Probe => {
                 // Discovery shares the playback worker and mutexes; never race a
                 // running animation or send a color merely to populate the UI.
                 if self.job.is_none() {
-                    return Ok(self.start_probe(|i| match i {
-                        0 => Board::open().map(|_| ()),
-                        1 => Keyboard::open().and_then(|keyboard| keyboard.settings().map(|_| ())),
-                        _ => dram::detect(crate::component),
+                    let cherry_hw = self.cherry_hw.clone();
+                    let cherry_hw_lock = self.cherry_hw_lock.clone();
+                    let cherry_busy = self.cherry_busy.clone();
+                    let cherry_held = self.cherry_handle_held.clone();
+                    let cherry_gen = self.cherry_gen.clone();
+                    let logi_hw = self.logitech_hw.clone();
+                    let logi_hw_lock = self.logitech_hw_lock.clone();
+                    let logi_busy = self.logitech_busy.clone();
+                    let logi_held = self.logitech_handle_held.clone();
+                    let logi_gen = self.logitech_gen.clone();
+                    return Ok(self.start_probe(move |i| match i {
+                        0 => {
+                            if Board::open().is_ok() {
+                                ProbeOutcome::Ready
+                            } else {
+                                ProbeOutcome::Unavailable
+                            }
+                        }
+                        1 => {
+                            let Ok(_lock) = cherry_hw_lock.try_lock() else {
+                                return ProbeOutcome::Skipped;
+                            };
+                            if cherry_busy.load(Ordering::Acquire) > 0
+                                || cherry_held.load(Ordering::Acquire) > 0
+                            {
+                                return ProbeOutcome::Skipped;
+                            }
+                            let g = cherry_gen.load(Ordering::Acquire);
+                            let res = Keyboard::open().and_then(|keyboard| keyboard.settings());
+                            if cherry_gen.load(Ordering::Acquire) != g
+                                || cherry_busy.load(Ordering::Acquire) > 0
+                            {
+                                return ProbeOutcome::Skipped;
+                            }
+                            match res {
+                                Ok(settings) => {
+                                    *cherry_hw.lock().unwrap() = Some(settings);
+                                    ProbeOutcome::Ready
+                                }
+                                Err(_) => {
+                                    *cherry_hw.lock().unwrap() = None;
+                                    ProbeOutcome::Unavailable
+                                }
+                            }
+                        }
+                        2 => {
+                            if dram::detect(crate::component).is_ok() {
+                                ProbeOutcome::Ready
+                            } else {
+                                ProbeOutcome::Unavailable
+                            }
+                        }
+                        _ => {
+                            let Ok(_lock) = logi_hw_lock.try_lock() else {
+                                return ProbeOutcome::Skipped;
+                            };
+                            if logi_busy.load(Ordering::Acquire) > 0
+                                || logi_held.load(Ordering::Acquire) > 0
+                            {
+                                return ProbeOutcome::Skipped;
+                            }
+                            let g = logi_gen.load(Ordering::Acquire);
+                            let res = LogitechProXRapid::open().map(|kb| kb.hardware_state().ok());
+                            if logi_gen.load(Ordering::Acquire) != g
+                                || logi_busy.load(Ordering::Acquire) > 0
+                            {
+                                return ProbeOutcome::Skipped;
+                            }
+                            match res {
+                                Ok(state) => {
+                                    *logi_hw.lock().unwrap() = state;
+                                    ProbeOutcome::Ready
+                                }
+                                Err(_) => {
+                                    *logi_hw.lock().unwrap() = None;
+                                    ProbeOutcome::Unavailable
+                                }
+                            }
+                        }
                     }));
                 }
             }
             Command::Stop => {
                 self.active.store(false, Ordering::Release);
+                self.cherry_in_sync.store(false, Ordering::Release);
+                self.logitech_in_sync.store(false, Ordering::Release);
+                self.cherry_gen.fetch_add(1, Ordering::AcqRel);
+                self.logitech_gen.fetch_add(1, Ordering::AcqRel);
+                self.user_stopped_sync = true;
+                self.refresh_watch_plan();
             }
             Command::Apply(targets, effect) => {
                 // 外设独立控制（如独立键盘页）或诊断命令直接下发设备，不覆盖灯效同步持久化配置。
@@ -661,8 +2050,20 @@ impl Player {
                 if self.job.is_some() {
                     return Ok(self.busy_status());
                 }
+                let prev_cherry = targets.keyboard.then(|| self.take_cherry_job()).flatten();
+                let prev_logitech = targets.logitech.then(|| self.take_logitech_job()).flatten();
+                let peripherals = self.sync_peripherals(targets);
                 return Ok(self.start(move |active, note, states| {
-                    run(targets, effect, active, states, |live| {
+                    if let Some(job) = prev_cherry {
+                        let _ = job.join();
+                    }
+                    if let Some(job) = prev_logitech {
+                        let _ = job.join();
+                    }
+                    if !active.load(Ordering::Acquire) {
+                        return "已停止发送，灯光可能保留最后一帧".into();
+                    }
+                    run(targets, effect, active, states, &peripherals, |live| {
                         *note.lock().unwrap() = live
                     })
                 }));
@@ -674,9 +2075,22 @@ impl Player {
                 if self.job.is_some() {
                     return Ok(self.busy_status());
                 }
+                let prev_cherry = targets.keyboard.then(|| self.take_cherry_job()).flatten();
+                let prev_logitech = targets.logitech.then(|| self.take_logitech_job()).flatten();
+                self.user_stopped_sync = false;
+                let peripherals = self.sync_peripherals(targets);
                 self.save_config(LightingConfig { targets, effect });
                 return Ok(self.start(move |active, note, states| {
-                    run(targets, effect, active, states, |live| {
+                    if let Some(job) = prev_cherry {
+                        let _ = job.join();
+                    }
+                    if let Some(job) = prev_logitech {
+                        let _ = job.join();
+                    }
+                    if !active.load(Ordering::Acquire) {
+                        return "已停止发送，灯光可能保留最后一帧".into();
+                    }
+                    run(targets, effect, active, states, &peripherals, |live| {
                         *note.lock().unwrap() = live
                     })
                 }));
@@ -687,19 +2101,194 @@ impl Player {
                 if colors.iter().any(|&c| c > 0xffffff) {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
+                if self.job.is_some() {
+                    return Ok(self.busy_status());
+                }
+                let prev_cherry = self.take_cherry_job();
+                self.cherry_in_sync.store(true, Ordering::Release);
+                let cherry_hw = self.cherry_hw.clone();
+                let hw_lock = self.cherry_hw_lock.clone();
+                let handle_held = self.cherry_handle_held.clone();
                 return Ok(self.start(move |active, _, states| {
+                    if let Some(job) = prev_cherry {
+                        let _ = job.join();
+                    }
+                    if !active.load(Ordering::Acquire) {
+                        return "已停止发送".into();
+                    }
                     states.lock().unwrap()[1] = DeviceStatus::Pending;
-                    let result = Keyboard::open().and_then(|keyboard| {
-                        if !active.load(Ordering::Acquire) {
-                            return Err(io::ErrorKind::Interrupted.into());
+                    let result = LeasedDevice::open(&handle_held, &hw_lock, active, Keyboard::open)
+                        .and_then(|keyboard| {
+                            if !active.load(Ordering::Acquire) {
+                                return Err(io::ErrorKind::Interrupted.into());
+                            }
+                            keyboard.dev.show_keys(&colors)?;
+                            if let Ok(settings) = keyboard.dev.settings() {
+                                *cherry_hw.lock().unwrap() = Some(settings);
+                            }
+                            Ok(())
+                        });
+                    match result {
+                        Ok(()) => {
+                            states.lock().unwrap()[1] = DeviceStatus::Verified;
+                            "已发送 87 键配色，CHERRY 已确认逐键模式".into()
                         }
-                        keyboard.show_keys(&colors)
-                    });
-                    match record(states, 1, DeviceStatus::Verified, result) {
-                        Ok(()) => "已发送 87 键配色，CHERRY 已确认逐键模式".into(),
-                        Err(e) => format!("逐键配色未完成。{e}"),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                            let mut st = states.lock().unwrap();
+                            if st[1] == DeviceStatus::Pending {
+                                st[1] = DeviceStatus::Unknown;
+                            }
+                            "已停止发送".into()
+                        }
+                        Err(e) => {
+                            let conn = Keyboard::connected();
+                            if !conn {
+                                *cherry_hw.lock().unwrap() = None;
+                            }
+                            states.lock().unwrap()[1] = if conn {
+                                DeviceStatus::Failed
+                            } else {
+                                DeviceStatus::Unavailable
+                            };
+                            format!("逐键配色未完成。{e}")
+                        }
                     }
                 }));
+            }
+            Command::CherryApply(cfg) => {
+                let cfg = cfg.normalized();
+                validate_cherry_config(&cfg)?;
+                if self.cherry_job.is_some() {
+                    *self.cherry_note.lock().unwrap() = "CHERRY 灯效正在运行，请先停止发送".into();
+                    return Ok(self.status(self.note.lock().unwrap().clone()));
+                }
+                self.detach_cherry_from_sync();
+                self.save_cherry_config(cfg.clone());
+                let hw = self.cherry_hw.clone();
+                let hw_lock = self.cherry_hw_lock.clone();
+                let handle_held = self.cherry_handle_held.clone();
+                return Ok(self.start_cherry(
+                    "正在应用到 CHERRY",
+                    move |active, note, states| {
+                        let dev = StandaloneDevice {
+                            states,
+                            hw: &hw,
+                            hw_lock: &hw_lock,
+                            handle_held: &handle_held,
+                        };
+                        run_cherry_standalone(cfg, active, &dev, |live| {
+                            *note.lock().unwrap() = live
+                        })
+                    },
+                ));
+            }
+            Command::CherryStop => {
+                self.cherry_active.store(false, Ordering::Release);
+                self.cherry_gen.fetch_add(1, Ordering::AcqRel);
+            }
+            Command::CherryRefresh => {
+                self.watcher_wake.0.lock().unwrap().cherry = true;
+                self.watcher_wake.1.notify_one();
+            }
+            Command::LogitechApply(cfg) => {
+                let cfg = cfg.normalized();
+                validate_logitech_config(&cfg)?;
+                if self.logitech_job.is_some() {
+                    *self.logitech_note.lock().unwrap() =
+                        "PRO X TKL RAPID 灯效正在运行，请先停止发送".into();
+                    return Ok(self.status(self.note.lock().unwrap().clone()));
+                }
+                self.user_stopped_logitech = false;
+                self.detach_logitech_from_sync();
+                self.save_logitech_config(cfg.clone());
+                let hw = self.logitech_hw.clone();
+                let hw_lock = self.logitech_hw_lock.clone();
+                let handle_held = self.logitech_handle_held.clone();
+                return Ok(self.start_logitech(
+                    "正在应用到 PRO X TKL RAPID",
+                    move |active, note, states| {
+                        let dev = StandaloneDevice {
+                            states,
+                            hw: &hw,
+                            hw_lock: &hw_lock,
+                            handle_held: &handle_held,
+                        };
+                        run_logitech_standalone(cfg, active, &dev, &[], |live| {
+                            *note.lock().unwrap() = live
+                        })
+                    },
+                ));
+            }
+            Command::LogitechStop => {
+                self.logitech_active.store(false, Ordering::Release);
+                self.logitech_gen.fetch_add(1, Ordering::AcqRel);
+                self.user_stopped_logitech = true;
+                self.refresh_watch_plan();
+            }
+            Command::LogitechRelease => {
+                let prev = self.take_logitech_job();
+                self.user_stopped_logitech = false;
+                self.detach_logitech_from_sync();
+                self.clear_logitech_config();
+                let hw = self.logitech_hw.clone();
+                let hw_lock = self.logitech_hw_lock.clone();
+                let handle_held = self.logitech_handle_held.clone();
+                return Ok(self.start_logitech(
+                    "正在恢复 PRO X TKL RAPID 板载灯效",
+                    move |active, _, states| {
+                        if let Some(job) = prev {
+                            let _ = job.join();
+                        }
+                        if !active.load(Ordering::Acquire) {
+                            return "已停止发送".into();
+                        }
+                        states.lock().unwrap()[3] = DeviceStatus::Pending;
+                        let res = LeasedDevice::open(
+                            &handle_held,
+                            &hw_lock,
+                            active,
+                            LogitechProXRapid::open,
+                        )
+                        .and_then(|mut kb| {
+                            kb.dev.release(false)?;
+                            let state = kb.dev.hardware_state().ok();
+                            Ok(state)
+                        });
+                        match res {
+                            Ok(state) => {
+                                *hw.lock().unwrap() = state;
+                                states.lock().unwrap()[3] = DeviceStatus::Ready;
+                                "已恢复 PRO X TKL RAPID 板载灯效".into()
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                                let mut st = states.lock().unwrap();
+                                if st[3] == DeviceStatus::Pending {
+                                    st[3] = DeviceStatus::Unknown;
+                                }
+                                "已停止发送".into()
+                            }
+                            Err(e) => {
+                                let conn = e.kind() != io::ErrorKind::NotFound
+                                    && LogitechProXRapid::connected();
+                                if !conn {
+                                    *hw.lock().unwrap() = None;
+                                }
+                                states.lock().unwrap()[3] = if conn {
+                                    DeviceStatus::Failed
+                                } else {
+                                    DeviceStatus::Unavailable
+                                };
+                                format!("恢复板载灯效未完成。{e}")
+                            }
+                        }
+                    },
+                ));
+            }
+            Command::LogitechRefresh => {
+                // Serialize through the single watcher thread so a page-entry refresh
+                // never races with Strategy A replug auto-restore.
+                self.watcher_wake.0.lock().unwrap().logitech = true;
+                self.watcher_wake.1.notify_one();
             }
         }
         Ok(self.status(self.note.lock().unwrap().clone()))
@@ -723,10 +2312,12 @@ impl Player {
         if self.job.is_some() {
             return self.busy_status();
         }
-        let active = self.active.clone();
+        let active = Arc::new(AtomicBool::new(true));
+        self.active = active.clone();
         let note = self.note.clone();
         let devices = self.devices.clone();
-        active.store(true, Ordering::Release);
+        let cherry_in_sync = self.cherry_in_sync.clone();
+        let logi_in_sync = self.logitech_in_sync.clone();
         *note.lock().unwrap() = if self.probing {
             "正在检测同步设备"
         } else {
@@ -736,11 +2327,83 @@ impl Player {
         self.job = Some(thread::spawn(move || {
             let result = work(&active, &note, &devices);
             // A stopped animation retains the last frame, not a playing state.
-            for status in devices.lock().unwrap().iter_mut() {
-                if *status == DeviceStatus::Playing {
-                    *status = DeviceStatus::Stopped;
-                } else if *status == DeviceStatus::Pending {
-                    *status = DeviceStatus::Unknown;
+            {
+                let mut states = devices.lock().unwrap();
+                for (idx, status) in states.iter_mut().enumerate() {
+                    if idx == 1 && !cherry_in_sync.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if idx == 3 && !logi_in_sync.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if *status == DeviceStatus::Playing {
+                        *status = DeviceStatus::Stopped;
+                    } else if *status == DeviceStatus::Pending {
+                        *status = DeviceStatus::Unknown;
+                    }
+                }
+            }
+            *note.lock().unwrap() = result;
+        }));
+        self.status(self.note.lock().unwrap().clone())
+    }
+
+    fn start_cherry(
+        &mut self,
+        initial_note: &'static str,
+        work: impl FnOnce(&AtomicBool, &Mutex<String>, &DeviceStates) -> String + Send + 'static,
+    ) -> Status {
+        if self.cherry_job.is_some() {
+            *self.cherry_note.lock().unwrap() = "CHERRY 灯效正在运行，请先停止发送".into();
+            return self.status(self.note.lock().unwrap().clone());
+        }
+        let active = Arc::new(AtomicBool::new(true));
+        self.cherry_active = active.clone();
+        let note = self.cherry_note.clone();
+        let devices = self.devices.clone();
+        let guard = CountGuard::acquire(&self.cherry_busy);
+        *note.lock().unwrap() = initial_note.into();
+        self.cherry_job = Some(thread::spawn(move || {
+            let _guard = guard;
+            let result = work(&active, &note, &devices);
+            {
+                let mut states = devices.lock().unwrap();
+                if states[1] == DeviceStatus::Playing {
+                    states[1] = DeviceStatus::Stopped;
+                } else if states[1] == DeviceStatus::Pending {
+                    states[1] = DeviceStatus::Unknown;
+                }
+            }
+            *note.lock().unwrap() = result;
+        }));
+        self.status(self.note.lock().unwrap().clone())
+    }
+
+    fn start_logitech(
+        &mut self,
+        initial_note: &'static str,
+        work: impl FnOnce(&AtomicBool, &Mutex<String>, &DeviceStates) -> String + Send + 'static,
+    ) -> Status {
+        if self.logitech_job.is_some() {
+            *self.logitech_note.lock().unwrap() =
+                "PRO X TKL RAPID 灯效正在运行，请先停止发送".into();
+            return self.status(self.note.lock().unwrap().clone());
+        }
+        let active = Arc::new(AtomicBool::new(true));
+        self.logitech_active = active.clone();
+        let note = self.logitech_note.clone();
+        let devices = self.devices.clone();
+        let guard = CountGuard::acquire(&self.logitech_busy);
+        *note.lock().unwrap() = initial_note.into();
+        self.logitech_job = Some(thread::spawn(move || {
+            let _guard = guard;
+            let result = work(&active, &note, &devices);
+            {
+                let mut states = devices.lock().unwrap();
+                if states[3] == DeviceStatus::Playing {
+                    states[3] = DeviceStatus::Stopped;
+                } else if states[3] == DeviceStatus::Pending {
+                    states[3] = DeviceStatus::Unknown;
                 }
             }
             *note.lock().unwrap() = result;
@@ -751,8 +2414,24 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
+        {
+            let _wake = self.watcher_wake.0.lock().unwrap();
+            self.watcher_active.store(false, Ordering::Release);
+            self.watcher_wake.1.notify_all();
+        }
         self.active.store(false, Ordering::Release);
+        self.cherry_active.store(false, Ordering::Release);
+        self.logitech_active.store(false, Ordering::Release);
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
         if let Some(job) = self.job.take() {
+            let _ = job.join();
+        }
+        if let Some(job) = self.cherry_job.take() {
+            let _ = job.join();
+        }
+        if let Some(job) = self.logitech_job.take() {
             let _ = job.join();
         }
     }
@@ -765,27 +2444,35 @@ mod tests {
     fn read_only_detection_reports_connected_memory_without_starting_playback() {
         let mut player = Player::default();
         player.probing = true;
-        *player.devices.lock().unwrap() = [DeviceStatus::Pending; 3];
+        *player.devices.lock().unwrap() = [DeviceStatus::Pending; SLOTS];
         let status = player.start(|active, _, states| {
-            probe_devices(active, states, |i| {
-                if i == 1 {
-                    Err(io::Error::other("no keyboard"))
-                } else {
-                    Ok(())
-                }
-            });
+            probe_devices(
+                active,
+                states,
+                &[0, 1, 2, 3],
+                [DeviceStatus::Unknown; SLOTS],
+                |i| {
+                    if i == 1 {
+                        ProbeOutcome::Unavailable
+                    } else {
+                        ProbeOutcome::Ready
+                    }
+                },
+            );
             String::new()
         });
         assert!(!status.running);
         player.job.take().unwrap().join().unwrap();
+        let done = player.command(Command::Status).unwrap();
         assert_eq!(
-            player.command(Command::Status).unwrap().devices,
+            done.devices,
             [
                 DeviceStatus::Ready,
                 DeviceStatus::Unavailable,
                 DeviceStatus::Ready
             ]
         );
+        assert_eq!(done.logitech_device, DeviceStatus::Ready);
     }
     #[test]
     fn device_failures_do_not_hide_successful_memory_verification() {
@@ -797,8 +2484,8 @@ mod tests {
         assert!(board(&[0x00b8ff], 0.).is_err());
         memory(&[0x00b8ff], 0.).unwrap();
         assert_eq!(
-            *states.lock().unwrap(),
-            [
+            &states.lock().unwrap()[..3],
+            &[
                 DeviceStatus::Failed,
                 DeviceStatus::Unknown,
                 DeviceStatus::Verified
@@ -860,6 +2547,8 @@ mod tests {
         for leds in [1, 2, 3, 21, 120] {
             let out = Output {
                 name: "ARGB".into(),
+                reconnect: false,
+                in_sync: None,
                 send: Box::new(move |pixels, _| {
                     assert_eq!(pixels.len(), leds as usize);
                     assert_eq!(pixels[0], 0xff0000);
@@ -921,6 +2610,7 @@ mod tests {
     fn only_gradient_commands_include_the_second_color() {
         let targets = Targets {
             keyboard: false,
+            logitech: false,
             memory: true,
             strips: false,
             leds: 0,
@@ -996,6 +2686,8 @@ mod tests {
                 let active = active.clone();
                 Output {
                     name: name.into(),
+                    reconnect: false,
+                    in_sync: None,
                     send: Box::new(move |pixels, _| {
                         assert_eq!(pixels, &[pixels[0]; 20]);
                         let mut frames = frames.borrow_mut();
@@ -1031,6 +2723,8 @@ mod tests {
     fn breathing_without_strips_uses_one_color_and_stops_on_last_error() {
         let output = Output {
             name: "内存".into(),
+            reconnect: false,
+            in_sync: None,
             send: Box::new(|pixels, _| {
                 assert_eq!(pixels, &[0xff4400]);
                 Err(io::Error::other("回读失败"))
@@ -1070,6 +2764,8 @@ mod tests {
             let stop = active.clone();
             let output = Output {
                 name: "内存".into(),
+                reconnect: false,
+                in_sync: None,
                 send: Box::new(move |pixels, phase| {
                     let frame = memory_frame(effect, 8, phase);
                     assert_eq!(frame.len(), 8);
@@ -1116,6 +2812,7 @@ mod tests {
     fn rejects_out_of_range_device_requests_before_any_io() {
         let targets = Targets {
             keyboard: false,
+            logitech: false,
             strips: true,
             memory: false,
             header: 3,
@@ -1197,6 +2894,7 @@ mod tests {
     fn startup_static_retries_only_failed_targets_and_clears_stale_error() {
         let targets = Targets {
             keyboard: false,
+            logitech: false,
             memory: true,
             strips: true,
             header: 0,
@@ -1211,12 +2909,14 @@ mod tests {
             targets,
             effect,
             &active,
+            None,
             &[Duration::from_millis(5), Duration::from_millis(5)],
             |req, _| {
                 let mut outputs = Vec::new();
-                let mut slot_notes = [None, None, None];
+                let mut slot_notes: [Option<String>; SLOTS] = Default::default();
                 let mut retry = Targets {
                     keyboard: false,
+                    logitech: false,
                     memory: false,
                     strips: false,
                     ..req
@@ -1227,6 +2927,8 @@ mod tests {
                         0,
                         Output {
                             name: "3 路 ARGB".into(),
+                            reconnect: false,
+                            in_sync: None,
                             send: Box::new(|_, _| Ok(())),
                         },
                     ));
@@ -1261,6 +2963,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         let targets = Targets {
             keyboard: false,
+            logitech: false,
             memory: true,
             strips: true,
             header: 0,
@@ -1281,12 +2984,14 @@ mod tests {
             targets,
             effect,
             &active,
+            None,
             &[Duration::from_millis(10), Duration::from_millis(10)],
             |req, _| {
                 let mut outputs = Vec::new();
-                let mut slot_notes = [None, None, None];
+                let mut slot_notes: [Option<String>; SLOTS] = Default::default();
                 let mut retry = Targets {
                     keyboard: false,
+                    logitech: false,
                     memory: false,
                     strips: false,
                     ..req
@@ -1296,6 +3001,8 @@ mod tests {
                         0,
                         Output {
                             name: "ARGB".into(),
+                            reconnect: false,
+                            in_sync: None,
                             send: Box::new(|_, _| Ok(())),
                         },
                     ));
@@ -1312,6 +3019,8 @@ mod tests {
                             2,
                             Output {
                                 name: "2 条内存".into(),
+                                reconnect: false,
+                                in_sync: None,
                                 send: Box::new(move |_, _| {
                                     if mem_frames.fetch_add(1, Ordering::AcqRel) >= 1 {
                                         stop.store(false, Ordering::Release);
@@ -1348,6 +3057,7 @@ mod tests {
         let saved = LightingConfig {
             targets: Targets {
                 keyboard: false,
+                logitech: false,
                 memory: true,
                 strips: true,
                 header: 0,
@@ -1396,6 +3106,7 @@ mod tests {
         player.job.take().unwrap().join().unwrap();
         let kb_only = Targets {
             keyboard: true,
+            logitech: false,
             memory: false,
             strips: false,
             header: 0,
@@ -1427,6 +3138,7 @@ mod tests {
         let initial = LightingConfig {
             targets: Targets {
                 keyboard: false,
+                logitech: false,
                 memory: true,
                 strips: true,
                 header: 0,
@@ -1475,7 +3187,7 @@ mod tests {
         let mut player = Player::default();
         let startup_note = "3 路 ARGB 已发送 · 内存未确认。SMBus 忙".to_owned();
         *player.note.lock().unwrap() = startup_note.clone();
-        let running = player.start_probe(|_| Ok(()));
+        let running = player.start_probe(|_| ProbeOutcome::Ready);
         assert!(!running.running);
         assert_eq!(running.note, "正在检测同步设备");
         player.job.take().unwrap().join().unwrap();
@@ -1483,5 +3195,658 @@ mod tests {
         let done = player.command(Command::Status).unwrap();
         assert_eq!(done.note, startup_note);
         assert_eq!(done.devices, [DeviceStatus::Ready; 3]);
+        assert_eq!(done.logitech_device, DeviceStatus::Ready);
+    }
+
+    #[test]
+    fn logitech_standalone_persists_and_runs_independently_of_sync() {
+        let dir = std::env::temp_dir().join(format!("mdc-logi-indep-{}", std::process::id()));
+        let sync_path = dir.join("lighting.json");
+        let logi_path = dir.join("logitech-keyboard.json");
+        let sync_cfg = LightingConfig {
+            targets: Targets {
+                keyboard: false,
+                logitech: false,
+                memory: true,
+                strips: true,
+                header: 0,
+                leds: 20,
+            },
+            effect: Effect {
+                mode: 1,
+                color: 0x00b8ff,
+                ..Effect::default()
+            },
+        };
+        lighting::save_config(&sync_path, &sync_cfg).unwrap();
+
+        let mut player = Player::load(Some(sync_path.clone()));
+        // Simulate a live sync animation on Board + Memory (logitech = false).
+        player.active.store(true, Ordering::Release);
+        let sync_active = player.active.clone();
+        player.job = Some(thread::spawn(move || {
+            while sync_active.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }));
+
+        // Start an independent Logitech worker directly (no USB I/O in test).
+        let logi_cfg = LogitechConfig::Effect(Effect {
+            mode: GRADIENT,
+            color: 0xff4400,
+            end_color: Some(0x12e1ed),
+            brightness: 80,
+            speed: 50,
+        });
+        player.save_logitech_config(logi_cfg.clone());
+        player.start_logitech("正在应用到 PRO X TKL RAPID", |active, _, states| {
+            states.lock().unwrap()[3] = DeviceStatus::Playing;
+            while active.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            "已停止".into()
+        });
+
+        let st = player.command(Command::Status).unwrap();
+        assert!(st.running);
+        assert!(st.logitech_running);
+        assert_eq!(st.config, Some(sync_cfg));
+        assert_eq!(st.logitech_config, Some(logi_cfg.clone()));
+
+        // Stopping standalone Logitech must NOT stop Board/Memory sync or touch lighting.json.
+        player.command(Command::LogitechStop).unwrap();
+        player.logitech_job.take().unwrap().join().unwrap();
+        assert!(player.command(Command::Status).unwrap().running);
+        assert!(!player.command(Command::Status).unwrap().logitech_running);
+        assert_eq!(lighting::load_config(&sync_path), Some(sync_cfg));
+        assert_eq!(
+            lighting::load_logitech_config(&logi_path),
+            Some(logi_cfg.clone())
+        );
+
+        // Stopping sync must NOT clear standalone logitech-keyboard.json.
+        player.command(Command::Stop).unwrap();
+        player.job.take().unwrap().join().unwrap();
+        assert_eq!(
+            lighting::load_logitech_config(&logi_path),
+            Some(logi_cfg.clone())
+        );
+
+        // Reloading player recovers BOTH independent configs cleanly.
+        let reloaded = Player::load(Some(sync_path.clone()));
+        assert_eq!(reloaded.config, Some(sync_cfg));
+        assert_eq!(reloaded.logitech_config, Some(logi_cfg));
+
+        // Detaching Logitech from a sync config that included it preserves other targets.
+        let synced_with_logi = LightingConfig {
+            targets: Targets {
+                logitech: true,
+                ..sync_cfg.targets
+            },
+            ..sync_cfg
+        };
+        let mut p2 = Player::load(Some(sync_path.clone()));
+        p2.save_config(synced_with_logi);
+        p2.detach_logitech_from_sync();
+        assert_eq!(p2.config, Some(sync_cfg));
+        assert_eq!(lighting::load_config(&sync_path), Some(sync_cfg));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logitech_frame_renders_spatial_gradient_and_rainbow_by_key_x() {
+        let grad = gradient(GRADIENT);
+        let frame = grad.logitech_frame(0.);
+        // Esc (left, index 5) should be much redder than P/B (right, index 20).
+        let r = |c: u32| (c >> 16) & 0xff;
+        let b = |c: u32| c & 0xff;
+        assert!(r(frame[5]) > r(frame[20]));
+        assert!(b(frame[20]) > b(frame[5]));
+        // Top brightness key (index 0, above F4) should sit between Esc and P/B.
+        assert!(r(frame[5]) > r(frame[0]) && r(frame[0]) > r(frame[20]));
+    }
+
+    #[test]
+    fn strategy_a_watcher_reapplies_static_after_unplug_or_sw_control_reset() {
+        let hw_lock = Mutex::new(());
+        let busy = AtomicUsize::new(0);
+        let sync_held = AtomicUsize::new(0);
+        let epoch = AtomicU64::new(0);
+        let states = DeviceStates::default();
+        let hw = LogitechHwState::default();
+        let note = Mutex::new(String::new());
+        let mut was_disconnected = false;
+        let plan = Mutex::new(WatchPlan {
+            sync_static: None,
+            standalone_static: Some(LogitechConfig::Effect(Effect {
+                mode: 0,
+                color: 0x00b8ff,
+                ..Effect::default()
+            })),
+        });
+        let ctx = LogitechWatchCtx {
+            hw_lock: &hw_lock,
+            busy: &busy,
+            sync_held: &sync_held,
+            epoch: &epoch,
+            plan: &plan,
+            states: &states,
+            hw: &hw,
+            logitech_note: &note,
+        };
+
+        // 1. Unplug clears hw state and sets Unavailable.
+        watcher_step(
+            &ctx,
+            &mut was_disconnected,
+            || false,
+            || panic!("must not open while disconnected"),
+            |_| panic!(),
+        );
+        assert!(was_disconnected);
+        assert_eq!(states.lock().unwrap()[3], DeviceStatus::Unavailable);
+        assert_eq!(*hw.lock().unwrap(), None);
+
+        // 2. Replug reads sw_controlled=false and automatically re-applies the saved frame.
+        let writes = std::cell::Cell::new(0usize);
+        watcher_step(
+            &ctx,
+            &mut was_disconnected,
+            || true,
+            || {
+                Ok(HardwareState {
+                    sw_controlled: false,
+                    sw_control_flags: 0,
+                    hardware_brightness: Some(50),
+                })
+            },
+            |frame| {
+                // Must NOT transiently publish pre-restore sw_controlled=false before restore finishes.
+                assert_eq!(*hw.lock().unwrap(), None);
+                assert!(frame.iter().all(|&c| c == 0x00b8ff));
+                writes.set(writes.get() + 1);
+                Ok(HardwareState {
+                    sw_controlled: true,
+                    sw_control_flags: 3,
+                    hardware_brightness: Some(50),
+                })
+            },
+        );
+        assert_eq!(writes.get(), 1);
+        assert!(!was_disconnected);
+        assert_eq!(states.lock().unwrap()[3], DeviceStatus::Sent);
+        assert_eq!(
+            *hw.lock().unwrap(),
+            Some(HardwareState {
+                sw_controlled: true,
+                sw_control_flags: 3,
+                hardware_brightness: Some(50),
+            })
+        );
+        assert!(note.lock().unwrap().contains("自动恢复"));
+
+        // 3. Steady state (sw_controlled=true, not disconnected) performs zero writes.
+        let mut writes2 = 0usize;
+        watcher_step(
+            &ctx,
+            &mut was_disconnected,
+            || true,
+            || {
+                Ok(HardwareState {
+                    sw_controlled: true,
+                    sw_control_flags: 3,
+                    hardware_brightness: Some(50),
+                })
+            },
+            |_| {
+                writes2 += 1;
+                Ok(HardwareState {
+                    sw_controlled: true,
+                    sw_control_flags: 3,
+                    hardware_brightness: Some(50),
+                })
+            },
+        );
+        assert_eq!(writes2, 0);
+
+        // 4. Empty plan (after LogitechRelease) stays read-only even when sw_controlled=false.
+        *plan.lock().unwrap() = WatchPlan::default();
+        let mut writes3 = 0usize;
+        watcher_step(
+            &ctx,
+            &mut was_disconnected,
+            || true,
+            || {
+                Ok(HardwareState {
+                    sw_controlled: false,
+                    sw_control_flags: 0,
+                    hardware_brightness: Some(13),
+                })
+            },
+            |_| {
+                writes3 += 1;
+                Ok(HardwareState {
+                    sw_controlled: true,
+                    sw_control_flags: 3,
+                    hardware_brightness: Some(13),
+                })
+            },
+        );
+        assert_eq!(writes3, 0);
+        assert_eq!(
+            *hw.lock().unwrap(),
+            Some(HardwareState {
+                sw_controlled: false,
+                sw_control_flags: 0,
+                hardware_brightness: Some(13),
+            })
+        );
+    }
+
+    #[test]
+    fn watcher_step_keeps_disconnected_on_failed_restore_and_discards_stale_generation() {
+        let hw_lock = Mutex::new(());
+        let busy = AtomicUsize::new(0);
+        let sync_held = AtomicUsize::new(0);
+        let epoch = AtomicU64::new(1);
+        let states = DeviceStates::default();
+        states.lock().unwrap()[3] = DeviceStatus::Unavailable;
+        let hw = LogitechHwState::default();
+        let note = Mutex::new(String::new());
+        let plan = Mutex::new(WatchPlan {
+            sync_static: Some(Effect::default()),
+            standalone_static: None,
+        });
+        let ctx = LogitechWatchCtx {
+            hw_lock: &hw_lock,
+            busy: &busy,
+            sync_held: &sync_held,
+            epoch: &epoch,
+            plan: &plan,
+            states: &states,
+            hw: &hw,
+            logitech_note: &note,
+        };
+
+        // 1. Failed restore must NOT fall through to Ready or clear was_disconnected.
+        let mut was_disconnected = true;
+        watcher_step(
+            &ctx,
+            &mut was_disconnected,
+            || true,
+            || {
+                Ok(HardwareState {
+                    sw_controlled: false,
+                    sw_control_flags: 0,
+                    hardware_brightness: Some(40),
+                })
+            },
+            |_| Err(io::Error::other("USB busy")),
+        );
+        assert!(was_disconnected);
+        assert_eq!(states.lock().unwrap()[3], DeviceStatus::Unavailable);
+        assert_eq!(*hw.lock().unwrap(), None);
+
+        // 2. If generation advances mid-poll (e.g. LogitechRelease arrived), watcher discards stale write.
+        let mut restore_called = false;
+        watcher_step(
+            &ctx,
+            &mut was_disconnected,
+            || true,
+            || {
+                epoch.fetch_add(1, Ordering::AcqRel);
+                Ok(HardwareState {
+                    sw_controlled: false,
+                    sw_control_flags: 0,
+                    hardware_brightness: Some(40),
+                })
+            },
+            |_| {
+                restore_called = true;
+                Ok(HardwareState {
+                    sw_controlled: true,
+                    sw_control_flags: 3,
+                    hardware_brightness: Some(40),
+                })
+            },
+        );
+        assert!(!restore_called);
+        assert_eq!(states.lock().unwrap()[3], DeviceStatus::Unavailable);
+        assert_eq!(*hw.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn cherry_watcher_tracks_plug_unplug_and_settings_read_only() {
+        let hw_lock = Mutex::new(());
+        let busy = AtomicUsize::new(1);
+        let sync_held = AtomicUsize::new(0);
+        let epoch = AtomicU64::new(0);
+        let states = DeviceStates::default();
+        let hw = CherryHwState::default();
+        let sample = KeyboardSettings {
+            effect_id: 3,
+            brightness_level: 4,
+            delay_level: 2,
+            rgb: 0xff4400,
+            lights_off: false,
+        };
+        let ctx = CherryWatchCtx {
+            hw_lock: &hw_lock,
+            busy: &busy,
+            sync_held: &sync_held,
+            epoch: &epoch,
+            states: &states,
+            hw: &hw,
+        };
+
+        // Busy skips hardware access completely.
+        cherry_watcher_step(
+            &ctx,
+            || panic!("must not poll while busy"),
+            || -> io::Result<()> { panic!() },
+            |_| panic!(),
+        );
+
+        busy.store(0, Ordering::Release);
+        // Unplugged clears cached hardware settings and marks Unavailable.
+        cherry_watcher_step(
+            &ctx,
+            || false,
+            || -> io::Result<()> { panic!("must not open while disconnected") },
+            |_| panic!(),
+        );
+        assert_eq!(states.lock().unwrap()[1], DeviceStatus::Unavailable);
+        assert_eq!(*hw.lock().unwrap(), None);
+
+        // Replugged reads settings without writing and restores Ready.
+        cherry_watcher_step(&ctx, || true, || Ok(()), |_| Ok(sample));
+        assert_eq!(states.lock().unwrap()[1], DeviceStatus::Ready);
+        assert_eq!(*hw.lock().unwrap(), Some(sample));
+    }
+
+    #[test]
+    fn detach_evicts_sync_output_immediately_even_when_color_is_constant() {
+        let active = Arc::new(AtomicBool::new(true));
+        let in_sync = Arc::new(AtomicBool::new(true));
+        let held = Arc::new(AtomicUsize::new(0));
+        let guard = CountGuard::acquire(&held);
+        let leased = LeasedDevice {
+            dev: (),
+            _guard: guard,
+        };
+        // Brightness 0 makes breathing produce color == 0 on every tick, so the old
+        // previous == Some(color) skip path used to starve detach indefinitely.
+        let effect = Effect {
+            mode: 1,
+            speed: 0,
+            brightness: 0,
+            ..Effect::default()
+        };
+        let in_sync_worker = in_sync.clone();
+        let active_worker = active.clone();
+        let handle = thread::spawn(move || {
+            let mut initial = Some(Output {
+                name: "PRO X TKL RAPID".into(),
+                reconnect: true,
+                in_sync: Some(in_sync_worker.clone()),
+                send: Box::new(move |_, _| {
+                    let _keep = &leased;
+                    Ok(())
+                }),
+            });
+            play_with_retries(
+                Targets {
+                    keyboard: false,
+                    logitech: true,
+                    memory: false,
+                    strips: false,
+                    header: 0,
+                    leds: 0,
+                },
+                effect,
+                &active_worker,
+                Some((&AtomicBool::new(false), &in_sync_worker)),
+                &[],
+                |req, _| Attempt {
+                    outputs: initial.take().into_iter().map(|o| (3, o)).collect(),
+                    slot_notes: Default::default(),
+                    retry: Targets {
+                        keyboard: false,
+                        logitech: false,
+                        memory: false,
+                        strips: false,
+                        ..req
+                    },
+                },
+                |_| {},
+            )
+        });
+
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(held.load(Ordering::Acquire), 1);
+        let t0 = Instant::now();
+        in_sync.store(false, Ordering::Release);
+        assert!(wait_until_zero(&held, &active, Duration::from_millis(300)));
+        assert!(t0.elapsed() < Duration::from_millis(250));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn probe_stop_reverts_unprobed_pending_slots_and_skips_locked_peripherals() {
+        let states = DeviceStates::default();
+        let previous = [
+            DeviceStatus::Unknown,
+            DeviceStatus::Sent,
+            DeviceStatus::Unknown,
+            DeviceStatus::Playing,
+        ];
+        *states.lock().unwrap() = [DeviceStatus::Pending; SLOTS];
+        let active = AtomicBool::new(true);
+        probe_devices(
+            &active,
+            &states,
+            &[0, 1, 2, 3],
+            previous,
+            |slot| match slot {
+                0 => ProbeOutcome::Ready,
+                1 => {
+                    // Simulate standalone CHERRY updating slot 1 while Probe skipped it.
+                    states.lock().unwrap()[1] = DeviceStatus::Verified;
+                    active.store(false, Ordering::Release);
+                    ProbeOutcome::Skipped
+                }
+                _ => panic!("must stop after active becomes false"),
+            },
+        );
+        assert_eq!(
+            *states.lock().unwrap(),
+            [
+                DeviceStatus::Ready,
+                DeviceStatus::Verified,
+                DeviceStatus::Unknown,
+                DeviceStatus::Playing,
+            ]
+        );
+    }
+
+    #[test]
+    fn next_retry_delay_falls_back_to_2s_for_disconnected_peripherals() {
+        let mut empty = std::iter::empty::<Duration>();
+        let streaming = Effect {
+            mode: 1,
+            ..Effect::default()
+        };
+        let logi_only = Targets {
+            keyboard: false,
+            logitech: true,
+            memory: false,
+            strips: false,
+            header: 0,
+            leds: 0,
+        };
+        assert_eq!(
+            next_retry_delay(&mut empty, logi_only, streaming),
+            Some(Duration::from_secs(2))
+        );
+        let mem_only = Targets {
+            memory: true,
+            logitech: false,
+            ..logi_only
+        };
+        assert_eq!(next_retry_delay(&mut empty, mem_only, streaming), None);
+    }
+
+    #[test]
+    fn cherry_standalone_runs_independently_of_sync_and_persists_draft() {
+        let dir = std::env::temp_dir().join(format!("mdc-cherry-indep-{}", std::process::id()));
+        let sync_path = dir.join("lighting.json");
+        let cherry_path = dir.join("cherry-keyboard.json");
+        let mut player = Player::load(Some(sync_path.clone()));
+
+        let sync_cfg = LightingConfig {
+            targets: Targets {
+                keyboard: false,
+                logitech: false,
+                memory: true,
+                strips: true,
+                header: 0,
+                leds: 20,
+            },
+            effect: Effect::default(),
+        };
+        let mut paint = vec![None; rgb::TKL_KEYS];
+        paint[0] = Some(0x123456);
+        let cherry_cfg = CherryConfig::PerKey {
+            paint,
+            brightness: 80,
+        };
+        player.save_config(sync_cfg);
+        player.save_cherry_config(cherry_cfg.clone());
+
+        player.start(|active, _, _| {
+            while active.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            "已停止".into()
+        });
+        player.start_cherry("正在应用到 CHERRY", |active, _, _| {
+            while active.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            "已停止".into()
+        });
+
+        let st = player.command(Command::Status).unwrap();
+        assert!(st.running);
+        assert!(st.cherry_running);
+        assert_eq!(st.cherry_config, Some(cherry_cfg.clone()));
+
+        // Stopping standalone CHERRY does not stop sync playback or clobber lighting.json.
+        player.command(Command::CherryStop).unwrap();
+        player.cherry_job.take().unwrap().join().unwrap();
+        assert!(player.command(Command::Status).unwrap().running);
+        assert!(!player.command(Command::Status).unwrap().cherry_running);
+        assert_eq!(lighting::load_config(&sync_path), Some(sync_cfg));
+        assert_eq!(
+            lighting::load_cherry_config(&cherry_path),
+            Some(cherry_cfg.clone())
+        );
+
+        player.command(Command::Stop).unwrap();
+        player.job.take().unwrap().join().unwrap();
+
+        let reloaded = Player::load(Some(sync_path.clone()));
+        assert_eq!(reloaded.cherry_config, Some(cherry_cfg));
+
+        // Detaching CHERRY from a sync config keeps remaining targets intact.
+        let mut p2 = Player::load(Some(sync_path.clone()));
+        p2.save_config(LightingConfig {
+            targets: Targets {
+                keyboard: true,
+                ..sync_cfg.targets
+            },
+            ..sync_cfg
+        });
+        p2.detach_cherry_from_sync();
+        assert_eq!(p2.config, Some(sync_cfg));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_targets_does_not_mark_detached_peripheral_slots_pending() {
+        let states = DeviceStates::default();
+        *states.lock().unwrap() = [
+            DeviceStatus::Unknown,
+            DeviceStatus::Verified,
+            DeviceStatus::Unknown,
+            DeviceStatus::Sent,
+        ];
+        let peripherals = SyncPeripheralHandles {
+            cherry_in_sync: Arc::new(AtomicBool::new(false)),
+            cherry_handle_held: Arc::new(AtomicUsize::new(0)),
+            cherry_hw_lock: Arc::new(Mutex::new(())),
+            cherry_hw: CherryHwState::default(),
+            logitech_in_sync: Arc::new(AtomicBool::new(false)),
+            logitech_handle_held: Arc::new(AtomicUsize::new(0)),
+            logitech_hw_lock: Arc::new(Mutex::new(())),
+            logitech_hw: LogitechHwState::default(),
+        };
+        let attempt = open_targets(
+            Targets {
+                keyboard: true,
+                logitech: true,
+                memory: false,
+                strips: false,
+                header: 0,
+                leds: 0,
+            },
+            Effect::default(),
+            &AtomicBool::new(true),
+            &states,
+            &peripherals,
+        );
+        assert!(attempt.outputs.is_empty());
+        assert!(!attempt.retry.any());
+        let st = *states.lock().unwrap();
+        assert_eq!(st[1], DeviceStatus::Verified);
+        assert_eq!(st[3], DeviceStatus::Sent);
+    }
+
+    #[test]
+    fn replacing_slow_standalone_job_returns_immediately_without_active_flag_deadlock() {
+        let mut player = Player::default();
+        let old_exited = Arc::new(AtomicBool::new(false));
+        let old_exited_worker = old_exited.clone();
+        player.start_logitech("old", move |active, _, _| {
+            while active.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            // Simulate a slow HID cleanup after receiving stop.
+            thread::sleep(Duration::from_millis(100));
+            old_exited_worker.store(true, Ordering::Release);
+            "old done".into()
+        });
+
+        let t0 = Instant::now();
+        let prev = player.take_logitech_job();
+        let old_exited_check = old_exited.clone();
+        let status = player.start_logitech("new", move |_, _, states| {
+            if let Some(prev) = prev {
+                let _ = prev.join();
+            }
+            assert!(old_exited_check.load(Ordering::Acquire));
+            states.lock().unwrap()[3] = DeviceStatus::Ready;
+            "new done".into()
+        });
+        // Pipe thread returned immediately without waiting for the 100ms old job cleanup.
+        assert!(t0.elapsed() < Duration::from_millis(50));
+        assert_eq!(status.logitech_note, "new");
+
+        player.logitech_job.take().unwrap().join().unwrap();
+        let done = player.command(Command::Status).unwrap();
+        assert_eq!(done.logitech_note, "new done");
+        assert_eq!(done.logitech_device, DeviceStatus::Ready);
+        assert_eq!(player.logitech_busy.load(Ordering::Acquire), 0);
     }
 }

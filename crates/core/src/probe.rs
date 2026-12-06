@@ -12,6 +12,7 @@ pub struct Report {
     pub asus_active_instance: Result<bool, String>,
     pub hid_interfaces: Result<Vec<HidInterface>, String>,
     pub lighting_service_active: Result<bool, String>,
+    pub ghub_service_active: Result<bool, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -100,6 +101,7 @@ pub fn run() -> Report {
         asus_active_instance: active,
         hid_interfaces: hid_interfaces().map_err(|e| e.to_string()),
         lighting_service_active: crate::rgb::lighting_service_active().map_err(|e| e.to_string()),
+        ghub_service_active: crate::rgb::logitech::ghub_service_active().map_err(|e| e.to_string()),
     }
 }
 
@@ -139,6 +141,7 @@ fn hid_interfaces() -> hidapi::HidResult<Vec<HidInterface>> {
             let device = match (vid, pid) {
                 (0x0b05, 0x19af) => "ASUS Aura",
                 (0x046a, 0x01bc) => "CHERRY MX 1.1 TKL",
+                (0x046d, 0xc35b) => "Logitech PRO X TKL RAPID",
                 _ => return None,
             };
             Some(HidInterface {
