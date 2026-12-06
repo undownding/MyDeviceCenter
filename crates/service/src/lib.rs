@@ -259,7 +259,7 @@ mod tests {
                 .listen(&running, |peer| {
                     let result = serve_lights(peer, &running, |cmd| {
                         match cmd {
-                            Command::Apply(_, e) => {
+                            Command::Apply(_, e) | Command::ApplySync(_, e) => {
                                 assert_eq!(e.mode, 4);
                                 playing = true;
                             }
@@ -277,6 +277,7 @@ mod tests {
                             devices: Default::default(),
                             running: playing,
                             note: "灯效".into(),
+                            ..Status::default()
                         })
                     });
                     if !playing {

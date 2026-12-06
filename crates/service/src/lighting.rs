@@ -1,9 +1,14 @@
 use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 pub const GRADIENT: usize = 6;
 pub const CROSSFADE: usize = 7;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Targets {
     pub keyboard: bool,
@@ -14,7 +19,13 @@ pub struct Targets {
     pub leds: u8,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+impl Targets {
+    pub fn any(self) -> bool {
+        self.keyboard || self.memory || self.strips
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Effect {
     pub mode: usize,
@@ -44,10 +55,20 @@ impl Effect {
         self.end_color.unwrap_or(0x12e1ed)
     }
 
-    // Older services reject unknown fields. Only send B for the two new modes.
-    pub fn apply(mut self, targets: Targets) -> Command {
+    pub fn normalized(mut self) -> Self {
         self.end_color = self.is_gradient().then(|| self.color_b());
-        Command::Apply(targets, self)
+        self
+    }
+
+    // Older services reject unknown fields. Only send B for the two new modes.
+    /// Apply directly to targets without modifying the persisted lighting sync config.
+    pub fn apply(self, targets: Targets) -> Command {
+        Command::Apply(targets, self.normalized())
+    }
+
+    /// Apply and persist as the lighting sync profile (auto-applied on service startup).
+    pub fn apply_sync(self, targets: Targets) -> Command {
+        Command::ApplySync(targets, self.normalized())
     }
 
     pub fn keyboard_mode(self) -> Option<mdc_core::rgb::KeyboardMode> {
@@ -154,7 +175,10 @@ pub enum Command {
     Status,
     /// Inspect device identities without changing colors, modes or addresses.
     Probe,
+    /// Direct device apply (standalone peripheral pages / diagnostics). Never modifies lighting.json.
     Apply(Targets, Effect),
+    /// Lighting sync apply: persists to lighting.json and auto-applies on service startup.
+    ApplySync(Targets, Effect),
     /// One complete ANSI TKL canvas in desktop order. No device offsets on the wire.
     PerKey(Vec<u32>),
     Stop,
@@ -177,10 +201,130 @@ pub enum DeviceStatus {
     Stopped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightingConfig {
+    pub targets: Targets,
+    pub effect: Effect,
+}
+
+pub fn validate(targets: Targets, effect: Effect) -> io::Result<()> {
+    if !targets.any()
+        || targets.header > 3
+        || targets.leds > 120
+        || (targets.strips && targets.leds == 0)
+        || effect.mode > CROSSFADE
+        || effect.is_gradient() != effect.end_color.is_some()
+        || effect.end_color.is_some_and(|color| color > 0xffffff)
+        || effect.brightness > 100
+        || effect.speed > 100
+        || effect.color > 0xffffff
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+pub fn service_config_path() -> Option<PathBuf> {
+    let base = std::env::var_os("ProgramData")
+        .or_else(|| std::env::var_os("PROGRAMDATA"))
+        .map(PathBuf::from)?;
+    Some(base.join("MyDeviceCenter").join("lighting.json"))
+}
+
+pub fn load_config(path: &Path) -> Option<LightingConfig> {
+    let text = fs::read_to_string(path).ok()?;
+    let config: LightingConfig = serde_json::from_str(&text).ok()?;
+    validate(config.targets, config.effect).ok()?;
+    Some(config)
+}
+
+pub fn save_config(path: &Path, config: &LightingConfig) -> io::Result<()> {
+    validate(config.targets, config.effect)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let data = serde_json::to_vec_pretty(config)?;
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    // Replace the previous configuration only after a complete atomic write.
+    let mut file = fs::File::create_new(&tmp)?;
+    let written = file.write_all(&data).and_then(|_| file.sync_all());
+    drop(file);
+    let result = written.and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Status {
     pub running: bool,
     pub note: String,
     #[serde(default)]
     pub devices: [DeviceStatus; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<LightingConfig>,
+    #[serde(default)]
+    pub config_save_failed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lighting_config_roundtrips_atomically_and_rejects_invalid_values() {
+        let dir = std::env::temp_dir().join(format!("mdc-light-cfg-{}", std::process::id()));
+        let path = dir.join("lighting.json");
+        let cfg = LightingConfig {
+            targets: Targets {
+                keyboard: false,
+                memory: true,
+                strips: true,
+                header: 2,
+                leds: 24,
+            },
+            effect: Effect {
+                mode: CROSSFADE,
+                color: 0xff4400,
+                end_color: Some(0x00b8ff),
+                brightness: 80,
+                speed: 65,
+            },
+        };
+        save_config(&path, &cfg).unwrap();
+        assert_eq!(load_config(&path), Some(cfg));
+
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        fs::write(&tmp, b"occupied").unwrap();
+        let next = LightingConfig {
+            effect: Effect {
+                mode: 0,
+                end_color: None,
+                ..cfg.effect
+            },
+            ..cfg
+        };
+        assert!(save_config(&path, &next).is_err());
+        assert_eq!(fs::read(&tmp).unwrap(), b"occupied");
+        assert_eq!(load_config(&path), Some(cfg));
+        fs::remove_file(tmp).unwrap();
+
+        save_config(&path, &next).unwrap();
+        assert_eq!(load_config(&path), Some(next));
+
+        let invalid = LightingConfig {
+            effect: Effect {
+                mode: GRADIENT,
+                end_color: None,
+                ..cfg.effect
+            },
+            ..cfg
+        };
+        assert!(save_config(&path, &invalid).is_err());
+        fs::write(&path, r#"{"targets":{"keyboard":false,"memory":false,"strips":false,"header":0,"leds":20},"effect":{"mode":0,"color":0,"brightness":100,"speed":50}}"#).unwrap();
+        assert_eq!(load_config(&path), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

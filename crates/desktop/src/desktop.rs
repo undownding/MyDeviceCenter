@@ -61,7 +61,7 @@ impl Desktop {
             picker: None,
             palette: picker::load(),
             fan: fan::Fans::load(),
-            lights: Default::default(),
+            lights: lighting::Lights::load(),
             drag: None,
             focus,
             started: Instant::now(),

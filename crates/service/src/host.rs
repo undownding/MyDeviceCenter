@@ -200,6 +200,7 @@ fn serve(ready: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let mut board = Pipe::create(BOARD)?;
     let mut lights = Pipe::create(LIGHTS)?;
     let hub = BoardHub::load(board::service_config_path().as_deref());
+    let mut output = crate::output::Player::load(crate::lighting::service_config_path());
     ready()?;
     thread::scope(|scope| {
         // The fan controller runs in the service whenever a client is connected
@@ -212,7 +213,7 @@ fn serve(ready: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
             result
         });
         // The lighting job belongs to the service, independent of either pipe connection.
-        let mut output = crate::output::Player::default();
+        output.apply_saved();
         let result = lights.listen(&RUNNING, |peer| {
             crate::serve_lights(peer, &RUNNING, |command| output.command(command))
         });
