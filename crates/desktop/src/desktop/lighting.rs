@@ -1,6 +1,9 @@
 use super::*;
 use mdc_core::rgb::TKL_KEYS;
-use mdc_service::lighting::{CROSSFADE, DeviceStatus, Effect, GRADIENT, Targets, scale};
+use mdc_service::lighting::{
+    CROSSFADE, DeviceStatus, Effect, GRADIENT, LightingConfig, Targets, load_config, scale,
+    service_config_path,
+};
 
 fn device_status(status: DeviceStatus, fallback: &'static str) -> &'static str {
     match status {
@@ -59,6 +62,9 @@ pub struct Lights {
     per_key: bool,
     paint: Paint,
     undo: Vec<Paint>,
+    synced_config: Option<LightingConfig>,
+    pending_sync: Option<LightingConfig>,
+    dirty: bool,
 }
 impl Default for Lights {
     fn default() -> Self {
@@ -75,10 +81,80 @@ impl Default for Lights {
             per_key: false,
             paint: [None; 87],
             undo: Vec::new(),
+            synced_config: None,
+            pending_sync: None,
+            dirty: false,
         }
     }
 }
 impl Lights {
+    pub fn load() -> Self {
+        let mut lights = Self::default();
+        if let Some(cfg) = service_config_path().as_deref().and_then(load_config) {
+            lights.apply_config(cfg);
+        }
+        lights
+    }
+
+    fn apply_config(&mut self, cfg: LightingConfig) {
+        self.synced_config = Some(cfg);
+        self.pending_sync = None;
+        self.dirty = false;
+        self.sync = [cfg.targets.strips, cfg.targets.keyboard, cfg.targets.memory];
+        self.selection_changed = [true; 3];
+        self.header = cfg.targets.header;
+        if cfg.targets.leds > 0 {
+            self.leds = cfg.targets.leds;
+        }
+        self.shared = cfg.effect;
+        if self.sync[1] {
+            self.per_key = false;
+        }
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.pending_sync = None;
+    }
+
+    pub fn expect_sync(&mut self, cfg: LightingConfig) {
+        self.pending_sync = Some(cfg);
+    }
+
+    pub fn sync_from_service(&mut self, config: Option<LightingConfig>) {
+        let Some(cfg) = config else {
+            return;
+        };
+        if self.pending_sync == Some(cfg) {
+            self.pending_sync = None;
+            self.dirty = false;
+            self.synced_config = Some(cfg);
+            return;
+        }
+        if !self.dirty && self.synced_config != Some(cfg) {
+            self.apply_config(cfg);
+        }
+    }
+
+    pub fn sync_targets(&self) -> Targets {
+        Targets {
+            keyboard: self.sync[1],
+            memory: self.sync[2],
+            strips: self.sync[0],
+            header: self.header,
+            leds: self.leds,
+        }
+    }
+
+    pub fn set_leds(&mut self, leds: u8) {
+        self.leds = leds.clamp(1, 120);
+        self.mark_dirty();
+    }
+
+    fn set_header(&mut self, header: u8) {
+        self.header = header.min(3);
+        self.mark_dirty();
+    }
     pub fn update_device_selection(
         &mut self,
         page: Page,
@@ -130,6 +206,7 @@ impl Lights {
     }
 
     fn select_all(&mut self) {
+        self.mark_dirty();
         let eligible = std::array::from_fn::<_, 3, _>(|i| self.visible[i] && self.connected[i]);
         let all = (0..3).filter(|&i| eligible[i]).all(|i| self.sync[i]);
         for (i, available) in eligible.into_iter().enumerate() {
@@ -157,6 +234,7 @@ impl Lights {
                 self.local.mode = CROSSFADE;
             }
             self.sync[1] = false;
+            self.mark_dirty();
         }
     }
     fn edit(&mut self, keyboard: bool) -> &mut Effect {
@@ -164,6 +242,7 @@ impl Lights {
             self.detach();
             &mut self.local
         } else {
+            self.mark_dirty();
             &mut self.shared
         }
     }
@@ -183,6 +262,7 @@ impl Lights {
     fn toggle(&mut self, i: usize) {
         self.selection_changed[i] = true;
         self.sync[i] = !self.sync[i];
+        self.mark_dirty();
         if i == 1 && self.sync[i] {
             self.per_key = false
         }
@@ -639,18 +719,12 @@ impl Desktop {
         }
         let running = self.data.lighting_running;
         if self.page != Page::Keyboard {
-            let targets = Targets {
-                keyboard: self.lights.sync[1],
-                memory: self.lights.sync[2],
-                strips: self.lights.sync[0],
-                header: self.lights.header,
-                leds: self.lights.leds,
-            };
+            let targets = self.lights.sync_targets();
             if targets.strips {
                 let mut headers = row().gap(px(6.));
                 for (i, name) in ["全部", "1", "2", "3"].into_iter().enumerate() {
                     headers = headers.child(
-                        btn(name, cx, move |s| s.lights.header = i as u8)
+                        btn(name, cx, move |s| s.lights.set_header(i as u8))
                             .when(self.lights.header == i as u8, |d| {
                                 d.border_color(rgb(RED)).text_color(rgb(RED_LIGHT))
                             }),
@@ -693,11 +767,24 @@ impl Desktop {
                     move |s| {
                         if !s.data.service_running() {
                             s.page = Page::Settings;
-                        } else if !s.smoke {
-                            s.data.apply_lighting(targets, e)
+                        } else if !s.smoke && s.data.apply_sync_lighting(targets, e) {
+                            s.lights.expect_sync(LightingConfig {
+                                targets,
+                                effect: e.normalized(),
+                            });
                         }
                     },
                 ))
+                .when(self.data.lighting_config_save_failed, |d| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .whitespace_normal()
+                            .text_size(px(12.))
+                            .text_color(rgb(0xffc48a))
+                            .child("灯效配置未保存到磁盘，重启服务后可能恢复旧配置。"),
+                    )
+                })
                 .child(
                     div()
                         .w_full()
@@ -710,7 +797,7 @@ impl Desktop {
                             } else if targets.keyboard && e.keyboard_mode().is_none() {
                                 "CHERRY 不支持此灯效，应用时将跳过键盘。".to_owned()
                             } else {
-                                "退出桌面后服务会继续播放动画。".to_owned()
+                                "退出桌面或重启服务后会自动应用已保存的灯效。".to_owned()
                             }
                         } else {
                             self.data.lighting_note.clone()
@@ -869,7 +956,7 @@ impl Desktop {
                             if s.lights.per_key {
                                 s.data.apply_keys(s.lights.key_colors());
                             } else {
-                                s.data.apply_lighting(
+                                s.data.apply_device_lighting(
                                     Targets {
                                         keyboard: true,
                                         memory: false,
@@ -1185,5 +1272,82 @@ mod tests {
         assert!(!lights.sync[1]);
         assert_eq!(lights.paint[2], Some(0x123456));
         assert_eq!(lights.undo[0][2], None);
+    }
+
+    #[test]
+    fn service_config_hydrates_once_and_confirms_dirty_only_on_matching_sync() {
+        let cfg = LightingConfig {
+            targets: Targets {
+                keyboard: false,
+                memory: true,
+                strips: true,
+                header: 2,
+                leds: 30,
+            },
+            effect: Effect {
+                mode: CROSSFADE,
+                color: 0x00b8ff,
+                end_color: Some(0xff4400),
+                brightness: 75,
+                speed: 40,
+            },
+        };
+        let mut lights = Lights::default();
+        lights.sync_from_service(Some(cfg));
+        assert_eq!(lights.sync, [true, false, true]);
+        assert_eq!(lights.header, 2);
+        assert_eq!(lights.leds, 30);
+        assert_eq!(lights.shared, cfg.effect);
+
+        // Local edits must survive subsequent status polls carrying the old saved config.
+        lights.set_color(false, 0x112233);
+        lights.set_leds(42);
+        lights.sync_from_service(Some(cfg));
+        assert_eq!(lights.shared.color, 0x112233);
+        assert_eq!(lights.leds, 42);
+
+        // Queueing a sync apply keeps dirty=true until the service echoes the matching config.
+        // A stale poll or rejected apply (old config) must not clear dirty or revert edits.
+        let expected = LightingConfig {
+            targets: lights.sync_targets(),
+            effect: lights.shared.normalized(),
+        };
+        lights.expect_sync(expected);
+        lights.sync_from_service(Some(cfg));
+        assert!(lights.dirty);
+        assert_eq!(lights.shared.color, 0x112233);
+        assert_eq!(lights.leds, 42);
+
+        // Another local edit before service confirmation invalidates pending_sync so the
+        // older in-flight reply still cannot clear dirty.
+        lights.set_color(false, 0x223344);
+        lights.sync_from_service(Some(expected));
+        assert!(lights.dirty);
+        assert_eq!(lights.shared.color, 0x223344);
+
+        // Once the matching sync config is confirmed by the service, dirty clears.
+        let latest = LightingConfig {
+            targets: lights.sync_targets(),
+            effect: lights.shared.normalized(),
+        };
+        lights.expect_sync(latest);
+        lights.sync_from_service(Some(latest));
+        assert!(!lights.dirty);
+        assert_eq!(lights.synced_config, Some(latest));
+
+        // Keyboard-only sync config (leds = 0) must keep a valid non-zero strip length.
+        let kb_only = LightingConfig {
+            targets: Targets {
+                keyboard: true,
+                memory: false,
+                strips: false,
+                header: 0,
+                leds: 0,
+            },
+            effect: Effect::default(),
+        };
+        lights.sync_from_service(Some(kb_only));
+        assert_eq!(lights.sync, [false, true, false]);
+        assert_eq!(lights.leds, 42);
     }
 }

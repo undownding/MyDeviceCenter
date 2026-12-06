@@ -94,6 +94,7 @@ pub struct Telemetry {
     pub lighting_note: String,
     pub lighting_running: bool,
     pub lighting_devices: [DeviceStatus; 3],
+    pub lighting_config_save_failed: bool,
     service: Option<State>,
     setup_pending: Option<Setup>,
     setup_error: Option<String>,
@@ -305,6 +306,7 @@ impl Telemetry {
                                     d.lighting_running = false;
                                     d.lighting_note.clear();
                                     d.lighting_devices = Default::default();
+                                    d.lighting_config_save_failed = false;
                                 }
                             }
                             Event::Setup(result) => {
@@ -328,6 +330,8 @@ impl Telemetry {
                                     d.lighting_running = status.running;
                                     d.lighting_note = status.note;
                                     d.lighting_devices = status.devices;
+                                    d.lighting_config_save_failed = status.config_save_failed;
+                                    ui.lights.sync_from_service(status.config);
                                 }
                                 Err(e) => {
                                     d.lighting_devices = Default::default();
@@ -364,6 +368,7 @@ impl Telemetry {
             lighting_note: String::new(),
             lighting_running: false,
             lighting_devices: Default::default(),
+            lighting_config_save_failed: false,
             service: None,
             setup_pending: None,
             setup_error: None,
@@ -391,9 +396,21 @@ impl Telemetry {
         }
     }
 
-    pub fn apply_lighting(&mut self, targets: Targets, effect: Effect) {
-        if !self.lighting_running && !(targets.memory || targets.strips || targets.keyboard) {
+    pub fn apply_sync_lighting(&mut self, targets: Targets, effect: Effect) -> bool {
+        if self.lighting_running {
+            self.send_lighting(Command::Stop);
+            return false;
+        }
+        if !targets.any() {
             self.lighting_note = "请先选择同步设备".into();
+            return false;
+        }
+        self.send_lighting(effect.apply_sync(targets))
+    }
+
+    pub fn apply_device_lighting(&mut self, targets: Targets, effect: Effect) {
+        if !self.lighting_running && !targets.any() {
+            self.lighting_note = "请先选择设备".into();
             return;
         }
         self.send_lighting(effect.apply(targets));
@@ -403,9 +420,9 @@ impl Telemetry {
         self.send_lighting(Command::PerKey(colors.into()));
     }
 
-    fn send_lighting(&mut self, command: Command) {
+    fn send_lighting(&mut self, command: Command) -> bool {
         if self.setup_pending.is_some() {
-            return;
+            return false;
         }
         let command = if self.lighting_running {
             Command::Stop
@@ -414,8 +431,10 @@ impl Telemetry {
         };
         if self.actions.try_send(Action::Lights(command)).is_ok() {
             self.lighting_note = "正在等待服务确认".into();
+            true
         } else {
             self.lighting_note = "灯光服务忙，请稍后重试".into();
+            false
         }
     }
 
@@ -836,16 +855,20 @@ mod tests {
     #[test]
     fn lighting_discovery_preserves_explicit_user_commands() {
         let mut discovery = LightingDiscovery::default();
-        let effect = Effect::default().apply(Targets {
+        let targets = Targets {
             keyboard: false,
             memory: true,
             strips: false,
             header: 0,
             leds: 0,
-        });
+        };
         assert!(matches!(
-            discovery.command(Some(10), effect),
+            discovery.command(Some(10), Effect::default().apply(targets)),
             Command::Apply(..)
+        ));
+        assert!(matches!(
+            discovery.command(Some(10), Effect::default().apply_sync(targets)),
+            Command::ApplySync(..)
         ));
         discovery.replied(10, false, &Ok(Status::default()));
         assert!(matches!(
