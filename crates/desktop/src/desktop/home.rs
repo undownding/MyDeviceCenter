@@ -466,6 +466,124 @@ impl Desktop {
                     )
                     .child(group_at(4, "电压", volts, layout.lower_height)),
             );
+        let (show_cherry, show_logitech) = self
+            .lights
+            .display_peripherals(d.cherry_connected(), d.logitech_connected());
+        let both_keyboards = show_cherry && show_logitech;
+        let mini_w = if both_keyboards {
+            if small { 56. } else { 84. }
+        } else if small {
+            79.
+        } else {
+            134.
+        };
+        let mut cards = row().gap(px(10.)).w_full();
+        if show_cherry {
+            cards = cards.child(
+                tap("keyboard-link", cx, |s| s.page = Page::Keyboard)
+                    .flex_1()
+                    .min_w_0()
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(0x18181a))
+                    .h(px(PREVIEW_HEIGHT))
+                    .justify_around()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .child(self.mini_keyboard(mini_w, 0.))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .child(
+                                bold(
+                                    if both_keyboards {
+                                        "CHERRY"
+                                    } else {
+                                        "CHERRY MX 1.1 TKL"
+                                    },
+                                    if small || both_keyboards { 12. } else { 14. },
+                                )
+                                .truncate(),
+                            )
+                            .child(
+                                label(
+                                    format!(
+                                        "{} · {}",
+                                        if d.cherry_connected() {
+                                            "已连接"
+                                        } else {
+                                            "未连接"
+                                        },
+                                        if self.lights.sync[1] {
+                                            "同步预览"
+                                        } else {
+                                            "独立预览"
+                                        }
+                                    ),
+                                    12.,
+                                    MUTED,
+                                )
+                                .truncate(),
+                            ),
+                    )
+                    .child(icon("go", 13., DIM)),
+            );
+        }
+        if show_logitech {
+            cards = cards.child(
+                tap("logitech-link", cx, |s| s.page = Page::Logitech)
+                    .flex_1()
+                    .min_w_0()
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(0x18181a))
+                    .h(px(PREVIEW_HEIGHT))
+                    .justify_around()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .child(self.mini_logitech_keyboard(mini_w, 0.))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .child(
+                                bold(
+                                    if both_keyboards {
+                                        "PRO X RAPID"
+                                    } else {
+                                        "PRO X TKL RAPID"
+                                    },
+                                    if small || both_keyboards { 12. } else { 14. },
+                                )
+                                .truncate(),
+                            )
+                            .child(
+                                label(
+                                    format!(
+                                        "{} · {}",
+                                        if d.logitech_connected() {
+                                            "已连接"
+                                        } else {
+                                            "未连接"
+                                        },
+                                        if self.lights.logitech_synced() {
+                                            "同步预览"
+                                        } else {
+                                            "独立预览"
+                                        }
+                                    ),
+                                    12.,
+                                    MUTED,
+                                )
+                                .truncate(),
+                            ),
+                    )
+                    .child(icon("go", 13., DIM)),
+            );
+        }
         let external = col()
             .w(px(board_w))
             .gap(px(PREVIEW_GAP))
@@ -475,35 +593,7 @@ impl Desktop {
                 cx,
                 |s| s.page = Page::Sync,
             )))
-            .child(
-                tap("keyboard-link", cx, |s| s.page = Page::Keyboard)
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(0x18181a))
-                    .h(px(PREVIEW_HEIGHT))
-                    .justify_around()
-                    .px(px(8.))
-                    .child(self.mini_keyboard(if small { 79. } else { 134. }, 0.))
-                    .child(
-                        col()
-                            .gap(px(8.))
-                            .child(bold("CHERRY MX 1.1 TKL", if small { 12. } else { 14. }))
-                            .child(label(
-                                format!(
-                                    "{} · {}",
-                                    d.hid("046A:01BC"),
-                                    if self.lights.sync[1] {
-                                        "同步预览"
-                                    } else {
-                                        "独立预览"
-                                    }
-                                ),
-                                12.,
-                                MUTED,
-                            )),
-                    )
-                    .child(icon("go", 13., DIM)),
-            );
+            .child(cards);
         let modes = col()
             .flex_1()
             .gap(px(PREVIEW_GAP))

@@ -129,8 +129,8 @@ pub fn serve_lights(
     running: &AtomicBool,
     handle: impl FnOnce(Command) -> io::Result<Status>,
 ) -> io::Result<()> {
-    // A full 87-key canvas uses up to 87 eight-digit RGB values plus JSON framing.
-    let command = peer.receive(1024, Duration::from_secs(2), running)?;
+    // A full 92-key Logitech per-key canvas JSON uses ~900 bytes plus command framing.
+    let command = peer.receive(2048, Duration::from_secs(2), running)?;
     peer.send(&handle(command)?)?;
     // Wait until the client has read the response before resetting the pipe.
     peer.receive::<()>(4, Duration::from_secs(2), running)
@@ -259,7 +259,7 @@ mod tests {
                 .listen(&running, |peer| {
                     let result = serve_lights(peer, &running, |cmd| {
                         match cmd {
-                            Command::Apply(_, e) => {
+                            Command::Apply(_, e) | Command::ApplySync(_, e) => {
                                 assert_eq!(e.mode, 4);
                                 playing = true;
                             }
@@ -272,11 +272,19 @@ mod tests {
                             Command::Stop => {
                                 playing = false;
                             }
+                            Command::CherryApply(_)
+                            | Command::CherryStop
+                            | Command::CherryRefresh
+                            | Command::LogitechApply(_)
+                            | Command::LogitechStop
+                            | Command::LogitechRelease
+                            | Command::LogitechRefresh => {}
                         }
                         Ok(Status {
                             devices: Default::default(),
                             running: playing,
                             note: "灯效".into(),
+                            ..Status::default()
                         })
                     });
                     if !playing {
@@ -289,6 +297,7 @@ mod tests {
         let request = |cmd| lights_pipe(pipe::open(&name, process::id()).unwrap(), cmd).unwrap();
         let targets = lighting::Targets {
             keyboard: false,
+            logitech: false,
             memory: false,
             strips: true,
             header: 0,

@@ -11,8 +11,8 @@ use std::{
 };
 use windows_service::{
     service::{
-        Service, ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState,
-        ServiceType,
+        Service, ServiceAccess, ServiceDependency, ServiceErrorControl, ServiceInfo,
+        ServiceStartType, ServiceState, ServiceType,
     },
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
@@ -53,7 +53,7 @@ fn service_info(dir: &Path) -> ServiceInfo {
         error_control: ServiceErrorControl::Normal,
         executable_path: dir.join(EXE),
         launch_arguments: vec![SERVICE_ARG.into()],
-        dependencies: vec![],
+        dependencies: vec![ServiceDependency::Service("Winmgmt".into())],
         account_name: None,
         account_password: None,
     }
@@ -161,5 +161,9 @@ mod tests {
         assert_eq!(info.launch_arguments, ["--service"]);
         assert_eq!(info.service_type, ServiceType::OWN_PROCESS);
         assert_eq!(info.start_type, ServiceStartType::AutoStart);
+        assert_eq!(
+            info.dependencies,
+            [ServiceDependency::Service("Winmgmt".into())]
+        );
     }
 }

@@ -7,7 +7,7 @@ use mdc_core::Monitor;
 
 const HELP: &str = "MyDeviceCenter | 只读硬件诊断
   mdc snapshot [次数]  采集 CPU、内存、磁盘与 NVIDIA 显卡，默认一次，多次时每秒一行 JSON
-  mdc probe            检查 Windows 上的 PawnIO、ASUS 风扇接口及 Aura / CHERRY HID
+  mdc probe            检查 Windows 上的 PawnIO、ASUS 风扇接口及 Aura / 键盘 HID
   mdc board [FanType]  读取 ASUS 风扇策略（默认 0）、CPU 包温和主板传感器
                        在项目根目录运行，首次先执行 scripts/fetch-lhm.ps1";
 
