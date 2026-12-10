@@ -1220,6 +1220,27 @@ impl Desktop {
                     "检测到 Logitech G HUB 服务正在运行。若键盘灯光闪烁或被覆盖，请先退出 G HUB。",
                 ))
             })
+            .when(l.logitech.visible && self.data.dynamic_lighting_busy(), |d| {
+                d.child(
+                    row()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(rgb(0xffc48a))
+                                .text_size(px(14.))
+                                .child("检测到 Windows 动态光效已开启且 Logitech LampArray 服务正在运行。重启或登录后可能覆盖键盘灯效，请前往系统设置关闭。"),
+                        )
+                        .child(link_id(
+                            "open-dl-settings-sync",
+                            "打开动态光效设置",
+                            cx,
+                            |s| s.data.open_dynamic_lighting_settings(),
+                        )),
+                )
+            })
             .when(l.visible[2], |d| {
                 d.child(
                     row()
@@ -2236,6 +2257,27 @@ impl Desktop {
                         .text_size(px(12.))
                         .text_color(rgb(0xffc48a))
                         .child("检测到 Logitech G HUB 服务正在运行，若灯效被覆盖请先退出 G HUB。"),
+                )
+            })
+            .when(connected && self.data.dynamic_lighting_busy(), |d| {
+                d.child(
+                    row()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .text_color(rgb(0xffc48a))
+                                .child("检测到 Windows 动态光效已开启（Logitech LampArray 服务运行中），重启或登录后可能覆盖键盘灯效。"),
+                        )
+                        .child(link_id(
+                            "open-dl-settings-logitech",
+                            "打开动态光效设置",
+                            cx,
+                            |s| s.data.open_dynamic_lighting_settings(),
+                        )),
                 )
             });
 

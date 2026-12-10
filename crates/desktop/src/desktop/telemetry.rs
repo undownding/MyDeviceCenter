@@ -782,6 +782,39 @@ impl Telemetry {
             .is_some_and(|p| matches!(p.ghub_service_active, Ok(true)))
     }
 
+    pub fn dynamic_lighting_busy(&self) -> bool {
+        dynamic_lighting_conflict(
+            self.probe.as_ref().map(|p| &p.lamparray_service_active),
+            self.probe
+                .as_ref()
+                .map(|p| &p.windows_dynamic_lighting_active),
+        )
+    }
+
+    pub fn wake_probe(&self) {
+        *self.probe_wake.0.lock().unwrap() = true;
+        self.probe_wake.1.notify_one();
+    }
+
+    pub fn open_dynamic_lighting_settings(&self) {
+        thread::spawn(|| {
+            use windows_sys::Win32::UI::{
+                Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
+            };
+            // SAFETY: static UTF-16 NUL-terminated verb and URI; no handles owned.
+            unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    windows_sys::w!("open"),
+                    windows_sys::w!("ms-settings:personalization-lighting"),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
+        });
+    }
+
     fn send_lighting(&mut self, command: Command) -> bool {
         if self.setup_pending.is_some() {
             return false;
@@ -940,6 +973,16 @@ impl Telemetry {
 }
 
 // A previous desktop may still own the single board pipe. Never retry sensor failures.
+fn dynamic_lighting_conflict(
+    lamparray: Option<&Result<bool, String>>,
+    dynamic_lighting: Option<&Result<bool, String>>,
+) -> bool {
+    matches!(
+        (lamparray, dynamic_lighting),
+        (Some(Ok(true)), Some(Ok(true)))
+    )
+}
+
 fn monitor_when_free(
     active: &AtomicBool,
     mut monitor: impl FnMut() -> std::io::Result<()>,
@@ -1333,5 +1376,20 @@ mod tests {
         assert!(matches!(flags.take_command(), Some(Command::CherryRefresh)));
         assert!(!flags.has_pending());
         assert!(flags.take_command().is_none());
+    }
+
+    #[test]
+    fn dynamic_lighting_conflict_requires_both_service_and_windows_toggle() {
+        let ok_t = Ok(true);
+        let ok_f = Ok(false);
+        let err = Err("denied".to_owned());
+        assert!(dynamic_lighting_conflict(Some(&ok_t), Some(&ok_t)));
+        assert!(!dynamic_lighting_conflict(Some(&ok_t), Some(&ok_f)));
+        assert!(!dynamic_lighting_conflict(Some(&ok_f), Some(&ok_t)));
+        assert!(!dynamic_lighting_conflict(Some(&ok_f), Some(&ok_f)));
+        assert!(!dynamic_lighting_conflict(None, Some(&ok_t)));
+        assert!(!dynamic_lighting_conflict(Some(&ok_t), None));
+        assert!(!dynamic_lighting_conflict(Some(&err), Some(&ok_t)));
+        assert!(!dynamic_lighting_conflict(Some(&ok_t), Some(&err)));
     }
 }

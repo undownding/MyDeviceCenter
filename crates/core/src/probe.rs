@@ -13,6 +13,8 @@ pub struct Report {
     pub hid_interfaces: Result<Vec<HidInterface>, String>,
     pub lighting_service_active: Result<bool, String>,
     pub ghub_service_active: Result<bool, String>,
+    pub lamparray_service_active: Result<bool, String>,
+    pub windows_dynamic_lighting_active: Result<bool, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -102,6 +104,10 @@ pub fn run() -> Report {
         hid_interfaces: hid_interfaces().map_err(|e| e.to_string()),
         lighting_service_active: crate::rgb::lighting_service_active().map_err(|e| e.to_string()),
         ghub_service_active: crate::rgb::logitech::ghub_service_active().map_err(|e| e.to_string()),
+        lamparray_service_active: crate::rgb::logitech::lamparray_service_active()
+            .map_err(|e| e.to_string()),
+        windows_dynamic_lighting_active: crate::rgb::logitech::windows_dynamic_lighting_active()
+            .map_err(|e| e.to_string()),
     }
 }
 

@@ -949,6 +949,162 @@ pub fn ghub_service_active() -> io::Result<bool> {
     super::service_active(windows_sys::w!("LGHUBUpdaterService"))
 }
 
+/// Read-only check for Logitech LampArray Service (`logi_lamparray_service`), which bridges
+/// supported Logitech keyboards into Windows Dynamic Lighting.
+pub fn lamparray_service_active() -> io::Result<bool> {
+    super::service_active(windows_sys::w!("logi_lamparray_service"))
+}
+
+fn is_logitech_lamparray_device_key(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.contains("HID_DEVICE_SYSTEM_VHF")
+        || (upper.contains("VID_046D") && upper.contains("PID_C35B"))
+}
+
+fn dynamic_lighting_targets_logitech(
+    global_enabled: Option<u32>,
+    devices: &[(String, Option<u32>)],
+) -> bool {
+    if global_enabled.unwrap_or(0) == 0 {
+        return false;
+    }
+    let mut matched_any = false;
+    for (name, enabled) in devices {
+        if is_logitech_lamparray_device_key(name) {
+            matched_any = true;
+            if enabled.unwrap_or(1) != 0 {
+                return true;
+            }
+        }
+    }
+    !matched_any
+}
+
+struct RegKey(windows_sys::Win32::System::Registry::HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        // SAFETY: self.0 is an open registry key handle owned by this wrapper.
+        unsafe {
+            windows_sys::Win32::System::Registry::RegCloseKey(self.0);
+        }
+    }
+}
+
+fn open_reg_key(
+    parent: windows_sys::Win32::System::Registry::HKEY,
+    subkey: *const u16,
+) -> io::Result<Option<RegKey>> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+        System::Registry::{HKEY, KEY_READ, RegOpenKeyExW},
+    };
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: parent is a valid open/predefined HKEY, subkey is NUL-terminated UTF-16,
+    // and hkey receives the opened handle on ERROR_SUCCESS.
+    let status = unsafe { RegOpenKeyExW(parent, subkey, 0, KEY_READ, &mut hkey) };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(Some(RegKey(hkey)))
+}
+
+fn read_reg_dword(
+    key: windows_sys::Win32::System::Registry::HKEY,
+    name: *const u16,
+) -> io::Result<Option<u32>> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+        System::Registry::{REG_DWORD, RegQueryValueExW},
+    };
+    let mut ty = 0u32;
+    let mut data = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: key is a valid open HKEY, name is NUL-terminated UTF-16, and data/size match u32.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            name,
+            std::ptr::null(),
+            &mut ty,
+            (&mut data as *mut u32).cast::<u8>(),
+            &mut size,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    if ty != REG_DWORD || size != std::mem::size_of::<u32>() as u32 {
+        return Ok(None);
+    }
+    Ok(Some(data))
+}
+
+/// Strictly read-only check of whether Windows Dynamic Lighting (`HKCU\Software\Microsoft\Lighting`)
+/// is currently enabled for Logitech LampArray devices in this user session.
+pub fn windows_dynamic_lighting_active() -> io::Result<bool> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS},
+        System::Registry::{HKEY_CURRENT_USER, RegEnumKeyExW},
+    };
+    let Some(root) = open_reg_key(
+        HKEY_CURRENT_USER,
+        windows_sys::w!(r"Software\Microsoft\Lighting"),
+    )?
+    else {
+        return Ok(false);
+    };
+    let global_enabled = read_reg_dword(root.0, windows_sys::w!("AmbientLightingEnabled"))?;
+    if global_enabled.unwrap_or(0) == 0 {
+        return Ok(false);
+    }
+    let mut devices = Vec::new();
+    if let Some(devices_key) = open_reg_key(root.0, windows_sys::w!("Devices"))? {
+        let mut index = 0u32;
+        loop {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            // SAFETY: devices_key.0 is an open HKEY; buf/len provide writable UTF-16 storage.
+            let status = unsafe {
+                RegEnumKeyExW(
+                    devices_key.0,
+                    index,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            index = index.saturating_add(1);
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if status == ERROR_MORE_DATA {
+                continue;
+            }
+            if status != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(status as i32));
+            }
+            let name = String::from_utf16_lossy(&buf[..len as usize]);
+            if is_logitech_lamparray_device_key(&name)
+                && let Some(child) = open_reg_key(devices_key.0, buf.as_ptr())?
+            {
+                let enabled = read_reg_dword(child.0, windows_sys::w!("AmbientLightingEnabled"))?;
+                devices.push((name, enabled));
+            }
+        }
+    }
+    Ok(dynamic_lighting_targets_logitech(global_enabled, &devices))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,5 +1259,48 @@ mod tests {
         assert_eq!(scale_brightness(0, Some(255)), 0);
         assert_eq!(scale_brightness(75, Some(0)), 75);
         assert_eq!(scale_brightness(75, None), 75);
+    }
+
+    #[test]
+    fn dynamic_lighting_detection_respects_global_and_per_device_toggles() {
+        let vhf =
+            "HID#HID_DEVICE_SYSTEM_VHF#7&1d2f3a92&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+                .to_owned();
+        let other = "HID#VID_1532&PID_0099#6&123456&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            .to_owned();
+
+        assert!(is_logitech_lamparray_device_key(&vhf));
+        assert!(is_logitech_lamparray_device_key("hid#vid_046d&pid_c35b#0"));
+        assert!(!is_logitech_lamparray_device_key(&other));
+
+        // Global absent or off -> never active, even if a stale device subkey says 1.
+        assert!(!dynamic_lighting_targets_logitech(None, &[]));
+        assert!(!dynamic_lighting_targets_logitech(
+            Some(0),
+            &[(vhf.clone(), Some(1))]
+        ));
+
+        // Global on + matching VHF key enabled (or inheriting default) -> active.
+        assert!(dynamic_lighting_targets_logitech(
+            Some(1),
+            &[(vhf.clone(), Some(1))]
+        ));
+        assert!(dynamic_lighting_targets_logitech(
+            Some(1),
+            &[(vhf.clone(), None)]
+        ));
+
+        // Global on, but user explicitly disabled the Logitech VHF device -> not active.
+        assert!(!dynamic_lighting_targets_logitech(
+            Some(1),
+            &[(vhf.clone(), Some(0)), (other.clone(), Some(1))]
+        ));
+
+        // Global on, no matching device subkey yet -> Windows defaults newly attached LampArray to on.
+        assert!(dynamic_lighting_targets_logitech(Some(1), &[]));
+        assert!(dynamic_lighting_targets_logitech(
+            Some(1),
+            &[(other, Some(0))]
+        ));
     }
 }

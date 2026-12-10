@@ -83,6 +83,14 @@ fn main() -> std::io::Result<()> {
                 "  LGHUBUpdaterService active: {:?}",
                 rgb::logitech::ghub_service_active()
             );
+            println!(
+                "  logi_lamparray_service active: {:?}",
+                rgb::logitech::lamparray_service_active()
+            );
+            println!(
+                "  Windows Dynamic Lighting active: {:?}",
+                rgb::logitech::windows_dynamic_lighting_active()
+            );
         }
         Some("--logitech-solid") => {
             let hex = args.next().unwrap_or_default();

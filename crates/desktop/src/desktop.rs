@@ -36,6 +36,7 @@ struct Desktop {
     data: Telemetry,
     page: Page,
     last_page: Page,
+    last_window_active: bool,
     collapsed: bool,
     monitor_scroll: [gpui::ScrollHandle; 5],
     confirm_remove: bool,
@@ -58,6 +59,7 @@ impl Desktop {
             data: Telemetry::start(cx, smoke),
             page: Page::Home,
             last_page: Page::Home,
+            last_window_active: true,
             collapsed: false,
             monitor_scroll: Default::default(),
             confirm_remove: false,
@@ -234,13 +236,22 @@ impl Render for Desktop {
         if self.page != Page::Fan {
             self.fan.clear_history();
         }
+        let window_active = window.is_window_active();
+        if window_active && !self.last_window_active && !self.smoke {
+            self.data.wake_probe();
+        }
+        self.last_window_active = window_active;
         if self.page != self.last_page {
             self.last_page = self.page;
             self.data
                 .set_keyboard_page_active(matches!(self.page, Page::Keyboard | Page::Logitech));
             match self.page {
                 Page::Keyboard if !self.smoke => self.data.auto_refresh_cherry(),
-                Page::Logitech if !self.smoke => self.data.auto_refresh_logitech(),
+                Page::Logitech if !self.smoke => {
+                    self.data.auto_refresh_logitech();
+                    self.data.wake_probe();
+                }
+                Page::Sync | Page::Settings if !self.smoke => self.data.wake_probe(),
                 _ => {}
             }
         }
