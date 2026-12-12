@@ -1,0 +1,13 @@
+PawnIO 2.2.0 by namazso
+https://pawnio.eu/
+https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe
+
+MyDeviceCenter bundles the original signed installer. PawnIO is installed
+separately and may be shared by other applications.
+
+From the official installer:
+"All rights reserved. This installer can be redistributed unmodified."
+https://github.com/a1ive/nwinfo/issues/86
+
+The SHA-256 and silent installation switches can be checked against:
+https://github.com/microsoft/winget-pkgs/blob/master/manifests/n/namazso/PawnIO/2.2.0/namazso.PawnIO.installer.yaml

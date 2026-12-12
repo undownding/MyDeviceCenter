@@ -27,7 +27,7 @@ Windows 桌面入口是 `mdc-desktop`。GPUI 0.2.2 负责绘制整个窗口，�
 | --- | --- |
 | `mdc-desktop.exe` | GPUI 桌面及 Windows 服务入口，无需 WebView2。 |
 | `libs/*.dll` | 主板采集使用的 .NET 程序集，加载前校验同一份字节。 |
-| `modules/SmbusI801.bin` | 内存调色用的已签名模块。PawnIO 驱动需另行安装。 |
+| `modules/SmbusI801.bin` | 内存调色用的已签名模块，由独立安装的 PawnIO 驱动加载。 |
 | `licenses/*.txt` | 第三方组件来源、版权及许可声明。 |
 
 服务以 LocalSystem 运行。安装器验证目标路径、创建受保护目录，并将安装路径写入 `HKLM\Software\MyDeviceCenter\InstallDir`。普通用户可读取和运行程序。请通过安装包测试服务注册，开发版不能直接注册为系统服务。命令行诊断可从工作区根目录运行 `cargo run -p mdc-cli -- board`。
@@ -35,6 +35,14 @@ Windows 桌面入口是 `mdc-desktop`。GPUI 0.2.2 负责绘制整个窗口，�
 开发时可用 `.\scripts\prepare-board.ps1` 准备可选的 `design/assets/board.png`，该图不随安装包分发，缺图时使用内置矢量图。
 
 无参数启动时，桌面先获取当前 Windows 会话的命名互斥锁，再初始化 GPUI。重复启动会查找带有应用标记的主窗口，必要时还原窗口并请求前台激活。服务入口 `--service`、管理命令 `--install`、`--register-stopped`（升级时保留已停止状态）、`--start`、`--uninstall` 和诊断命令 `--check-board`、`--smoke-test` 均独立运行。
+
+## PawnIO 离线安装
+
+仓库保留[原版签名安装程序及再分发说明](../vendor/PawnIO/)。[安装脚本](../installer/MyDeviceCenter.iss)在编译和解包后分别核对 SHA-256。升级依赖时，请对照 [PawnIO 发布页](https://github.com/namazso/PawnIO.Setup/releases)和 [WinGet 清单](https://github.com/microsoft/winget-pkgs/tree/master/manifests/n/namazso/PawnIO)核实版本、签名和摘要，并复核[内存调色的 DLL 校验值](../crates/core/src/dram/smbus.rs)。请保持官方安装程序原样，不要拆出驱动文件分发。
+
+首次安装默认勾选 `pawnio`，可用 `/MERGETASKS="!pawnio"` 跳过。安装器核对卸载项版本、驱动服务和 DLL。组件齐全且版本不低于内置版本时，隐藏该选项。缺少驱动或检测到旧版时，勾选后会在配置硬件服务前从临时目录执行 `PawnIO_setup.exe -install -silent`。无法确认已有版本、组件冲突或安装失败时会提示用户，保留桌面和其他服务功能。卸载 MyDeviceCenter 不会卸载 PawnIO。
+
+无人值守安装可使用 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG`。硬件服务配置失败返回 `12`，PawnIO 安装或验证失败返回 `13`。驱动要求重启时，交互安装显示重启提示，静默安装返回 `3010`。此时只注册需要的硬件服务，待系统重启后自动启动。
 
 ## 在源码仓库更新 LibreHardwareMonitor
 
@@ -98,6 +106,7 @@ if ($p.ExitCode -ne 0) { throw "桌面冒烟测试失败，退出码为 $($p.Exi
 - [ ] **键盘固件**　冒烟测试只打开页面。手工检查错误文件、多个引导盘、主控不匹配、确认前拔出、取消确认时均不写入。STM32 另测同端口切换 DFU、换端口拦截、布局不匹配和多个 DFU 设备。仅在有对应固件和恢复方案的测试键盘上确认实际传输、回读及重启后的按键功能。详见 [UF2](hardware-controls.md#客制化键盘固件) 与 [STM32 DFU](hardware-controls.md#品牌键盘固件) 适配范围。
 
 - [ ] **安装与迁移**　在干净 Windows 上测试默认目录、带空格和中文的自定义目录及旧版迁移。用 `sc.exe qc MyDeviceCenter` 核对 EXE 路径、`--service` 参数与 Winmgmt 依赖。验证升级保留运行、停止、未安装三种状态，移除服务保留 EXE，卸载后保留配置。
+- [ ] **PawnIO**　在隔离 Windows 环境中断网安装，确认先装驱动再启动服务，重启后复核设备状态。分别测试取消勾选、已有 2.1.0、同版和更高版本。检查失败提示和静默退出码，卸载 MyDeviceCenter 后确认 PawnIO 仍可用。
 - [ ] **冷启动**　从干净目录启动 Release，确认首屏出现导航、主板图和监控内容，只有一行顶栏。等待多次采样，观察数据刷新且界面可交互。
 - [ ] **单实例**　连续启动多次，确认只有一个主窗口。切到其他页面后最小化，再次启动应还原原窗口并保留页面。最大化时重复启动应保持最大化。关闭后应能重新启动。服务运行时重复上述检查。
 - [ ] **窗口控制**　拖动标题栏空白处，双击最大化、还原，再分别测试最小化、恢复和窗口按钮。缩小窗口及跨不同缩放比例的显示器移动时检查内容与按钮命中位置。有条件时覆盖 100%、125% 和 150% 缩放。

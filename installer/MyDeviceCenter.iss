@@ -1,5 +1,11 @@
 ﻿#define Vendor "..\vendor\LibreHardwareMonitor"
 #define Desktop "mdc-desktop.exe"
+#define PawnIODir "..\vendor\PawnIO"
+#define PawnIOSetup PawnIODir + "\PawnIO_setup.exe"
+#define PawnIOSha256 "1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032"
+#if LowerCase(GetSHA256OfFile(PawnIOSetup)) != PawnIOSha256
+  #error PawnIO 2.2.0 installer SHA-256 mismatch
+#endif
 
 [Setup]
 AppId=MyDeviceCenter
@@ -31,6 +37,7 @@ Name: "zhCN"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Tasks]
 Name: "service"; Description: "安装并启动硬件服务（主板监控、风扇和灯效控制）"; Check: OfferService
+Name: "pawnio"; Description: "安装 PawnIO 2.2.0 驱动（主板监控、风扇控制及内存灯效）"; Check: OfferPawnIO
 Name: "desktopicon"; Description: "创建桌面快捷方式"
 
 [Files]
@@ -39,6 +46,9 @@ Source: "{#ReleaseDir}\{#Desktop}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Vendor}\libs\*.dll"; DestDir: "{app}\libs"; Flags: ignoreversion
 Source: "{#Vendor}\modules\*.bin"; DestDir: "{app}\modules"; Flags: ignoreversion
 Source: "{#Vendor}\licenses\*.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#PawnIODir}\PawnIO-NOTICE.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+; Process the driver before Inno evaluates NeedRestart, which precedes ssPostInstall.
+Source: "{#PawnIOSetup}"; DestDir: "{tmp}"; Flags: deleteafterinstall; Tasks: pawnio; AfterInstall: ConfigurePawnIO
 
 [Registry]
 Root: HKLM; Subkey: "Software\MyDeviceCenter"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
@@ -54,13 +64,103 @@ Type: dirifempty; Name: "{app}"
 Filename: "{app}\{#Desktop}"; Description: "启动 MyDeviceCenter"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
+type
+  TPawnIOState = (PawnIOInstall, PawnIOReady, PawnIOUnknown);
 const
   ServiceKey = 'SYSTEM\CurrentControlSet\Services\MyDeviceCenter';
+  PawnIOKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO';
+  RebootRequired = 3010;
   Stopped = 10;
   WasRunning = 11;
 var
   PreviousState: Integer;
-  Prepared, Finished, Migrating, SetupFailed: Boolean;
+  Prepared, Finished, Migrating, ServiceFailed: Boolean;
+  PawnIOFailed, PawnIORestart: Boolean;
+
+function PawnIOState: TPawnIOState;
+var
+  DisplayVersion, LibPath: String;
+  Installed, Bundled, LibVersion: Int64;
+  HasDriver, HasLib: Boolean;
+begin
+  { Never overwrite an unrecognized installation. }
+  Result := PawnIOUnknown;
+  LibPath := ExpandConstant('{commonpf64}\PawnIO\PawnIOLib.dll');
+  HasLib := FileExists(LibPath);
+  HasDriver := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\PawnIO');
+  if not RegKeyExists(HKLM, PawnIOKey) then begin
+    if not HasDriver and not HasLib then Result := PawnIOInstall;
+    exit;
+  end;
+  if not RegQueryStringValue(HKLM, PawnIOKey, 'DisplayVersion', DisplayVersion) or
+     not StrToVersion(DisplayVersion, Installed) then exit;
+  Log('Installed PawnIO version: ' + DisplayVersion);
+  Bundled := {#StrToVersion(GetVersionNumbersString(PawnIOSetup))};
+  if HasLib and not GetPackedVersion(LibPath, LibVersion) then exit;
+  if ComparePackedVersion(Installed, Bundled) < 0 then begin
+    if not HasLib or (ComparePackedVersion(LibVersion, Bundled) < 0) then Result := PawnIOInstall;
+  end else if HasDriver and HasLib and (ComparePackedVersion(LibVersion, Bundled) >= 0) then begin
+    Log('PawnIO is already installed at the bundled version or later.');
+    Result := PawnIOReady;
+  end;
+end;
+
+function OfferPawnIO: Boolean;
+begin
+  Result := PawnIOState <> PawnIOReady;
+end;
+
+function InstallPawnIO: String;
+var
+  SetupPath: String;
+  Code: Integer;
+begin
+  Result := '';
+  { Recheck after task selection in case another installer has run. }
+  case PawnIOState of
+    PawnIOReady: exit;
+    PawnIOUnknown: begin
+      Result := '无法确认已有 PawnIO 的版本或组件是否完整，已保留原驱动。';
+      exit;
+    end;
+  end;
+  WizardForm.StatusLabel.Caption := '正在安装 PawnIO 驱动…';
+  SetupPath := ExpandConstant('{tmp}\PawnIO_setup.exe');
+  if CompareText(GetSHA256OfFile(SetupPath), '{#PawnIOSha256}') <> 0 then begin
+    Result := 'PawnIO 安装程序校验失败，已取消驱动安装。';
+    exit;
+  end;
+  if not Exec(SetupPath, '-install -silent', ExpandConstant('{tmp}'), SW_HIDE,
+              ewWaitUntilTerminated, Code) then begin
+    Result := '无法启动 PawnIO 安装程序。' + SysErrorMessage(Code);
+    exit;
+  end;
+  Log(Format('PawnIO setup returned %d', [Code]));
+  case Code of
+    0: if PawnIOState <> PawnIOReady then Result := '未能验证安装后的 PawnIO 驱动。';
+    RebootRequired: PawnIORestart := True;
+  else
+    Result := Format('PawnIO 安装失败（错误码 %d）。', [Code]);
+  end;
+end;
+
+procedure ConfigurePawnIO;
+var
+  DriverError: String;
+begin
+  try
+    DriverError := InstallPawnIO;
+  except
+    DriverError := GetExceptionMessage;
+  end;
+  if DriverError <> '' then begin
+    PawnIOFailed := True;
+    Log('PawnIO: ' + DriverError);
+    SuppressibleMsgBox(DriverError + #13#10 +
+      '主板监控、风扇控制和内存灯效可能不可用。请检查 PawnIO 后重试，或从 https://pawnio.eu/ 安装官方驱动。',
+      mbError, MB_OK, IDOK);
+  end;
+end;
 
 function OfferService: Boolean;
 begin
@@ -128,10 +228,11 @@ var
 begin
   if Step <> ssPostInstall then exit;
   if (PreviousState <> 0) or WizardIsTaskSelected('service') then begin
+    WizardForm.StatusLabel.Caption := '正在配置硬件服务…';
     Arg := '--install';
-    if PreviousState = Stopped then Arg := '--register-stopped';
+    if (PreviousState = Stopped) or PawnIORestart then Arg := '--register-stopped';
     if not ManageService(Arg) then begin
-      SetupFailed := True;
+      ServiceFailed := True;
       SuppressibleMsgBox('程序已安装，但硬件服务配置失败。请检查 Windows 服务状态后重新运行安装包。',
                          mbError, MB_OK, IDOK);
       exit;
@@ -141,9 +242,18 @@ begin
   Finished := True;
 end;
 
+function NeedRestart: Boolean;
+begin
+  { Tell unattended callers to reboot without restarting the PC for them. }
+  Result := PawnIORestart and not WizardSilent;
+end;
+
 function GetCustomSetupExitCode: Integer;
 begin
-  if SetupFailed then Result := 12 else Result := 0;
+  if ServiceFailed then Result := 12
+  else if PawnIOFailed then Result := 13
+  else if PawnIORestart and WizardSilent then Result := RebootRequired
+  else Result := 0;
 end;
 
 procedure DeinitializeSetup;
