@@ -11,10 +11,11 @@ try {
     $dir = (Resolve-Path -LiteralPath $dir).ProviderPath
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
-        foreach ($entry in ($env:MDC_SENSOR_HASHES.Trim() -split '\r?\n')) {
-            $hash, $name = $entry -split '\s+', 2
+        $manifest = ConvertFrom-Json -InputObject $env:MDC_SENSOR_MANIFEST
+        foreach ($entry in $manifest.libraries) {
+            $name = $entry.name
             $data = [IO.File]::ReadAllBytes([IO.Path]::Combine($dir, $name))
-            if ([BitConverter]::ToString($sha.ComputeHash($data)).Replace('-', '') -ne $hash) {
+            if ([BitConverter]::ToString($sha.ComputeHash($data)).Replace('-', '') -ne $entry.sha256) {
                 throw ('LibreHardwareMonitor SHA-256 mismatch: ' + $name)
             }
             [void][Reflection.Assembly]::Load($data)

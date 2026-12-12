@@ -48,9 +48,29 @@ fn status(hr: i32) -> io::Result<()> {
     }
 }
 
+fn module_digest(name: &str) -> io::Result<&'static str> {
+    #[derive(serde::Deserialize)]
+    struct Module<'a> {
+        name: &'a str,
+        sha256: &'a str,
+    }
+    #[derive(serde::Deserialize)]
+    struct Manifest<'a> {
+        #[serde(borrow)]
+        modules: Vec<Module<'a>>,
+    }
+    let manifest: Manifest = serde_json::from_str(crate::LHM_MANIFEST)?;
+    manifest
+        .modules
+        .into_iter()
+        .find(|m| m.name == name)
+        .map(|m| m.sha256)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Unknown PawnIO module"))
+}
+
 impl I801 {
     fn open(module: &Path, controller: &Controller) -> io::Result<Self> {
-        let blob = checked(module, controller.sha256)
+        let blob = checked(module, module_digest(controller.module)?)
             .map_err(|e| io::Error::other(format!("{}: {e}", controller.module)))?;
         checked(Path::new(DLL), DLL_SHA)
             .map_err(|e| io::Error::other(format!("PawnIOLib.dll: {e}")))?;
@@ -168,16 +188,24 @@ type OpenController = fn(&Path, &Controller) -> io::Result<(u32, Box<dyn Smbus>)
 pub(super) struct Controller {
     pub name: &'static str,
     pub module: &'static str,
-    pub sha256: &'static str,
     pub open: OpenController,
 }
 
 pub(super) const I801_CONTROLLER: Controller = Controller {
     name: "I801",
     module: "SmbusI801.bin",
-    sha256: "76b082a144027244fe7bbf3ca0e987e7dfa279aa87e0ccc2a6a918e10e2038e1",
     open: |path, controller| {
         let bus = I801::open(path, controller)?;
         Ok((bus.pci_id()?, Box::new(bus)))
     },
 };
+
+#[test]
+fn vendored_module_matches_the_embedded_manifest() {
+    let name = I801_CONTROLLER.module;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vendor/LibreHardwareMonitor/modules")
+        .join(name);
+    checked(&path, module_digest(name).unwrap()).unwrap();
+    assert!(module_digest("unknown.bin").is_err());
+}

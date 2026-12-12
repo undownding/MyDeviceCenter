@@ -21,12 +21,12 @@ Windows 桌面入口是 `mdc-desktop`。GPUI 0.2.2 负责绘制整个窗口，�
 .\scripts\package-desktop.ps1
 ```
 
-[依赖目录](../vendor/LibreHardwareMonitor/)已包含从 [LibreHardwareMonitor v0.9.6](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/tag/v0.9.6) 提取的文件。常规构建无需下载 ZIP。只有还原依赖时才运行 `.\scripts\fetch-lhm.ps1`，已有原始 ZIP 时可传入 `-Offline`。更新依赖时同步审核 `SHA256SUMS` 的加载顺序、模块哈希、版本和第三方许可。
+[依赖目录](../vendor/LibreHardwareMonitor/)已包含主板采集和内存调色需要的文件。打包直接校验本地文件，构建和运行期间均无需下载 LibreHardwareMonitor。Rust 将[版本和校验清单](../vendor/LibreHardwareMonitor/manifest.json)嵌入 EXE。
 
 | 文件（相对安装目录） | 用途 |
 | --- | --- |
 | `mdc-desktop.exe` | GPUI 桌面及 Windows 服务入口，无需 WebView2。 |
-| `libs/*.dll` | 主板采集使用的 9 个 .NET 程序集，加载前校验同一份字节。 |
+| `libs/*.dll` | 主板采集使用的 .NET 程序集，加载前校验同一份字节。 |
 | `modules/SmbusI801.bin` | 内存调色用的已签名模块。PawnIO 驱动需另行安装。 |
 | `licenses/*.txt` | 第三方组件来源、版权及许可声明。 |
 
@@ -35,6 +35,26 @@ Windows 桌面入口是 `mdc-desktop`。GPUI 0.2.2 负责绘制整个窗口，�
 开发时可用 `.\scripts\prepare-board.ps1` 准备可选的 `design/assets/board.png`，该图不随安装包分发，缺图时使用内置矢量图。
 
 无参数启动时，桌面先获取当前 Windows 会话的命名互斥锁，再初始化 GPUI。重复启动会查找带有应用标记的主窗口，必要时还原窗口并请求前台激活。服务入口 `--service`、管理命令 `--install`、`--register-stopped`（升级时保留已停止状态）、`--start`、`--uninstall` 和诊断命令 `--check-board`、`--smoke-test` 均独立运行。
+
+## 在源码仓库更新 LibreHardwareMonitor
+
+在工作区根目录用 PowerShell 运行下列命令之一。只有维护依赖时需要执行。
+
+| 命令 | 用途 |
+| --- | --- |
+| `.\scripts\update-lhm.ps1 -Latest -Check` | 预览最新稳定版，下载并验证候选文件，保留当前 vendor 目录。 |
+| `.\scripts\update-lhm.ps1 -Latest` | 更新到最新稳定版。 |
+| `.\scripts\update-lhm.ps1 -Version 0.9.6` | 指定版本，版本号可带 `v` 前缀。也可加 `-Check`。 |
+| `.\scripts\update-lhm.ps1` | 按当前清单恢复缺失或损坏的 DLL 和模块。加 `-Offline` 时只读取 `target/LibreHardwareMonitor-<版本>.zip`。 |
+| `.\scripts\verify-lhm.ps1` | 仅检查仓库中的文件集合和 SHA-256，无需 ZIP 或网络。 |
+
+更新脚本优先使用已登录的 GitHub CLI，也能直接访问公开 API。脚本按清单中的文件名选择 .NET Framework 发布包，并在读取程序集之前核对 GitHub 发布的 SHA-256。若上游未提供摘要，先独立核实 ZIP 的 SHA-256，再使用 `-Version <版本> -Sha256 <64位十六进制摘要>`。同一版本的摘要若与已提交的记录冲突，脚本会停止。
+
+脚本在独立的 Windows PowerShell 5.1 进程中遍历程序集引用，按依赖顺序加载，验证采集入口并提取清单列出的嵌入模块。验证不打开硬件。变更版本时会重新生成清单并同步上游许可文件。验证通过后才会替换目录，旧目录保存在脚本打印的 `target/lhm-*/previous` 路径下。原有 `fetch-lhm.ps1` 仍可用于恢复锁定版本。
+
+如果采集入口加载失败，更新会中止。依赖库的其他类型加载失败时，脚本会显示警告。例如，0.9.6 发布包中的 `RAMSPDToolkit-NDD` 引用了 `BlackSharp.Core 1.0.4.0`，随包提供的是 1.0.7.0。当前主板采集入口可通过加载测试，测试未覆盖这些类型的硬件功能。
+
+提交前检查 `git status` 和清单差异，尤其是新增或移除的 DLL、第三方版本及许可声明、PawnIO 模块变化。重新运行工作区测试和安装包构建，并在已适配的硬件上复核传感器、风扇控制和内存灯效。将清单、二进制文件与许可声明一起提交。
 
 ## 从 WebView2 迁移到 GPUI
 

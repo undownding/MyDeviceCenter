@@ -8,7 +8,7 @@
 
 服务运行或已停止时，均可在 **监控与服务** 点击 **移除服务**。确认移除并批准管理员提示后，服务会停止采集和灯效发送，交还风扇控制并注销服务。桌面程序和自定义色板会保留。
 
-- 安装目录的 `libs` 内含 9 个监控 DLL，采集端在加载前按内置清单逐个校验 SHA-256。缺少或损坏时请重新运行安装包。
+- 安装目录的 `libs` 包含监控 DLL，采集端在加载前按内置清单逐个校验 SHA-256。缺少或损坏时请重新运行安装包。
 - 服务依赖 Windows `Winmgmt` 服务以保证开机启动顺序。启动后会自动加载已保存的风扇配置（`%ProgramData%\MyDeviceCenter\fans.json`）与灯效同步配置（`%ProgramData%\MyDeviceCenter\lighting.json`）；若风扇配置处于生效状态，后台会持续维持风扇调速；若存在已保存的灯效配置，服务启动时自动重新应用（对开机初期尚未就绪的设备进行短时重试）。移除服务会停止采集并交还风扇控制，但保留配置与自定义色板。PawnIO 的安装与驱动状态需单独检查。
 
 ## 风扇调节
@@ -67,7 +67,7 @@ TX GAMING B860M WIFI 和 TUF GAMING B660M-PLUS WIFI D4 的控制面板与调节�
 勾选 **内存 RGB** 后选择恒亮、呼吸、闪烁、彩色循环、彩虹、渐变或关闭，点击 **应用到设备**。此操作不需要连接主板监控。服务在首次发送时回读两条内存的颜色；XPG 另校验直接模式，Ballistix 的模式命令寄存器不可用作状态回读。动态灯效期间复用已校验的设备，每帧仅更新实时颜色寄存器，帧间释放总线。若显示回读失败，部分灯珠可能已发生变化。
 
 - 已登记两条 `AX5U6400C3232G-DBROG` 或两条 `BL16G32C16U4BL.16FE` 的配置，各自限制 SMBus 控制器和协议。需安装已匹配的 x64 PawnIO 2.2.0，库路径为 `C:\Program Files\PawnIO\PawnIOLib.dll`。库或模块的 SHA-256 不匹配时拒绝加载。
-- 安装包将内存调色所需的签名模块放在 `modules/SmbusI801.bin`。模块来自 LibreHardwareMonitor 0.9.6，不包含 PawnIO 驱动。
+- 安装包将内存调色所需的签名模块放在 `modules/SmbusI801.bin`。模块来自[清单锁定的 LibreHardwareMonitor 版本](../vendor/LibreHardwareMonitor/manifest.json)，不包含 PawnIO 驱动。
 - 访问前获取 `Global\Access_SMBUS.HTP.Method` 互斥锁，按协议校验标识和配置，拒绝未知控制器。不写 SPD 或提交掉电保存。XPG 只使用已分配地址；Ballistix 页面检测只读，显式应用灯效时允许为已验证的共享灯控分配空闲独立地址。退出或重启后的颜色由硬件决定。
 - 参考 [PawnIO I801 模块](https://github.com/namazso/PawnIO.Modules/blob/master/SmbusI801.p)、[OpenRGB ENE 识别](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/ENESMBusController/ENESMBusControllerDetect.cpp)与[颜色排列](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/ENESMBusController/ENESMBusController.cpp)。
 

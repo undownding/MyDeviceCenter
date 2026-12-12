@@ -14,22 +14,7 @@ try {
     }
     if (!$Iscc) { throw 'Install Inno Setup 7 or pass -Iscc <path to ISCC.exe>.' }
     $Iscc = (Resolve-Path -LiteralPath $Iscc).Path
-    $vendor = 'vendor/LibreHardwareMonitor'
-    $manifest = Get-Content -LiteralPath "$vendor/SHA256SUMS"
-    $names = foreach ($line in $manifest) {
-        if ($line -notmatch '^([a-f0-9]{64})  ([\w.-]+\.dll)$') { throw "Invalid checksum: $line" }
-        $name = $Matches[2]
-        if ((Get-FileHash -LiteralPath "$vendor/libs/$name").Hash -ne $Matches[1]) {
-            throw "Invalid DLL checksum: $name"
-        }
-        $name
-    }
-    $files = Get-ChildItem -LiteralPath "$vendor/libs" -Filter '*.dll' -File -Force
-    if (!$names -or (Compare-Object $names $files.Name)) { throw 'Unexpected vendor DLL set.' }
-    if ((Get-FileHash -LiteralPath "$vendor/modules/SmbusI801.bin").Hash -ne
-        '76b082a144027244fe7bbf3ca0e987e7dfa279aa87e0ccc2a6a918e10e2038e1') {
-        throw 'Invalid I801 module checksum.'
-    }
+    & "$PSScriptRoot/verify-lhm.ps1"
     & "$PSScriptRoot/build-desktop.ps1" -Release | Out-Host
     $meta = cargo metadata --locked --offline --format-version 1 --no-deps | ConvertFrom-Json
     if ($LASTEXITCODE) { throw 'Cannot resolve Cargo metadata.' }

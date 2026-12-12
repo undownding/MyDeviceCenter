@@ -254,10 +254,7 @@ fn collector_command(script: &str) -> Result<Command, String> {
         // Windows PowerShell 5.1 needs its own built-in modules even under pwsh 7.
         .env_remove("PSModulePath")
         .env_remove("MDC_SENSOR_LIBS")
-        .env(
-            "MDC_SENSOR_HASHES",
-            include_str!("../../../vendor/LibreHardwareMonitor/SHA256SUMS"),
-        )
+        .env("MDC_SENSOR_MANIFEST", crate::LHM_MANIFEST)
         .env(
             "MDC_FAN_PROFILES",
             serde_json::to_string(PROFILES).map_err(|e| e.to_string())?,
@@ -415,7 +412,10 @@ mod tests {
             String::from_utf8_lossy(&result.stderr)
         );
         let result = command
-            .env("MDC_SENSOR_HASHES", "00  LibreHardwareMonitorLib.dll")
+            .env(
+                "MDC_SENSOR_MANIFEST",
+                r#"{"libraries":[{"name":"LibreHardwareMonitorLib.dll","sha256":"00"}]}"#,
+            )
             .output()
             .unwrap();
         assert!(!result.status.success());

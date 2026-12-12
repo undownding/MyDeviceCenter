@@ -37,7 +37,7 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"
 Source: "prepare.ps1"; Flags: dontcopy
 Source: "{#ReleaseDir}\{#Desktop}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Vendor}\libs\*.dll"; DestDir: "{app}\libs"; Flags: ignoreversion
-Source: "{#Vendor}\modules\SmbusI801.bin"; DestDir: "{app}\modules"; Flags: ignoreversion
+Source: "{#Vendor}\modules\*.bin"; DestDir: "{app}\modules"; Flags: ignoreversion
 Source: "{#Vendor}\licenses\*.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Registry]
