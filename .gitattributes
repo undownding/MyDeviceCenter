@@ -3,4 +3,5 @@
 *.png binary
 *.zip binary
 *.dll binary
+*.exe binary
 *.bin binary
