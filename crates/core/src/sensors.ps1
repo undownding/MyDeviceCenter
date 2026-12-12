@@ -87,8 +87,14 @@ try {
             $hardware.Update()
             if ($hardware.HardwareType -eq 'Cpu') {
                 foreach ($s in $hardware.Sensors) {
-                    if ($s.SensorType -eq 'Temperature' -and $s.Name -eq 'CPU Package') {
-                        $report.cpu_package_c = $s.Value
+                    if ($s.SensorType -eq 'Temperature' -and
+                        $s.Name -in 'CPU Package','Core (Tctl/Tdie)','Core (Tctl)','Core (Tdie)') {
+                        # LHM reports Zen control/die temperatures separately on offset CPUs.
+                        # Use the hottest valid package/control reading, never individual CCDs.
+                        if ($s.Value -gt 0 -and $s.Value -lt 120 -and
+                            ($null -eq $report.cpu_package_c -or $s.Value -gt $report.cpu_package_c)) {
+                            $report.cpu_package_c = $s.Value
+                        }
                     } elseif ($s.SensorType -in 'Clock','Voltage' -or
                               ($s.SensorType -eq 'Temperature' -and $s.Name -in 'Core Average','CPU Core')) {
                         Add-Channel $report $hardware $s
@@ -108,14 +114,21 @@ try {
                             $suffix = $sid.Substring($prefix.Length)
                             if ($suffix -match '^(0|[1-9][0-9]*)$') {
                                 $idx = [int]$suffix
-                                if ($idx -lt $profile.headers.Count) {
+                                if ($idx -lt $profile.headers.Count -and
+                                    (!$profile.named -or $s.Name -eq $profile.headers[$idx])) {
                                     $val = $s.Value
                                     if ($null -ne $val -and ![float]::IsNaN($val) -and ![float]::IsInfinity($val)) {
                                         $report.fan_pwms += ,@($idx, [double]$val)
                                     }
                                     if ($null -ne $s.Control -and $profile.headers[$idx] -and $profile.controls -contains $idx) {
-                                        $controls[$idx] = $s.Control
-                                        $report.controls += $idx
+                                        # An ambiguous endpoint is never eligible for a write.
+                                        if ($controls.ContainsKey($idx)) {
+                                            $controls[$idx] = $null
+                                            $report.controls = @($report.controls | Where-Object { $_ -ne $idx })
+                                        } else {
+                                            $controls[$idx] = $s.Control
+                                            $report.controls += $idx
+                                        }
                                     }
                                 }
                             }
@@ -191,6 +204,7 @@ try {
                     if (!$sample.elevated -or $null -eq $p -or $p.controls -notcontains $index -or
                         $sample.controls -notcontains $index -or $null -eq $control -or
                         $rpm.Count -ne 1 -or $rpm[0].value -le 0 -or
+                        ($p.named -and $rpm[0].name -ne $p.headers[$index]) -or
                         $null -eq $temp -or !($temp -gt 0 -and $temp -lt 120) -or
                         $duty -lt 0 -or $duty -gt 100 -or $control.MaxSoftwareValue -lt 100) {
                         if ($owned.ContainsKey($index)) {

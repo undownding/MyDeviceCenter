@@ -85,6 +85,9 @@ impl ChannelConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FanConfig {
+    /// Legacy (unscoped) configurations may only drive the two original boards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motherboard: Option<String>,
     pub mode: usize,
     pub all_active: bool,
     pub controlled: BTreeSet<usize>,
@@ -94,6 +97,7 @@ pub struct FanConfig {
 impl Default for FanConfig {
     fn default() -> Self {
         Self {
+            motherboard: None,
             mode: 1,
             all_active: false,
             controlled: BTreeSet::new(),
@@ -103,6 +107,12 @@ impl Default for FanConfig {
 }
 
 impl FanConfig {
+    pub fn matches_board(&self, model: &str) -> bool {
+        self.motherboard.as_deref().map_or_else(
+            || super::fan_profile(model).is_some_and(|p| !p.named),
+            |saved| saved.trim().eq_ignore_ascii_case(model.trim()),
+        )
+    }
     pub fn is_active(&self) -> bool {
         self.all_active || !self.controlled.is_empty()
     }
@@ -156,7 +166,7 @@ impl FanConfig {
     /// Evaluate the active configuration against a live sensor sample to produce
     /// bounded software PWM commands for all eligible channels.
     pub fn evaluate(&self, sensors: &Sensors, gpu_fallback_c: Option<f32>) -> FanCommand {
-        if !self.is_active() {
+        if !self.is_active() || !self.matches_board(&sensors.motherboard) {
             return FanCommand::Automatic;
         }
         let Some(cpu_temp) = sensors
@@ -315,6 +325,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mdc-fan-cfg-{}", std::process::id()));
         let path = dir.join("fans.json");
         let mut cfg = FanConfig {
+            motherboard: Some("ASUS PRIME B650-PLUS".into()),
             mode: 4,
             all_active: true,
             controlled: BTreeSet::from([0, 1]),

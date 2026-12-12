@@ -1,5 +1,7 @@
 mod assets;
+mod devices;
 mod fan;
+mod firmware;
 mod home;
 mod lighting;
 mod picker;
@@ -27,8 +29,10 @@ enum Page {
     Fan,
     Sync,
     Effects,
+    Devices,
     Keyboard,
     Logitech,
+    Firmware,
     Settings,
 }
 
@@ -44,6 +48,8 @@ struct Desktop {
     palette: [Option<u32>; 8],
     fan: fan::Fans,
     lights: lighting::Lights,
+    devices: devices::Devices,
+    firmware: firmware::Firmware,
     drag: Option<(Drag, Bounds<Pixels>)>,
     focus: FocusHandle,
     started: Instant,
@@ -55,6 +61,11 @@ impl Desktop {
     fn new(window: &mut Window, cx: &mut Context<Self>, smoke: bool) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
+        let ui = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            ui.upgrade()
+                .is_none_or(|ui| !ui.read(cx).firmware.writing())
+        });
         Self {
             data: Telemetry::start(cx, smoke),
             page: Page::Home,
@@ -67,6 +78,8 @@ impl Desktop {
             palette: picker::load(),
             fan: fan::Fans::load(),
             lights: lighting::Lights::load(),
+            devices: devices::Devices::new(cx),
+            firmware: Default::default(),
             drag: None,
             focus,
             started: Instant::now(),
@@ -138,24 +151,13 @@ impl Desktop {
             (Page::Home, "控制面板", "home", None),
             (Page::Fan, "风扇调节", "fan", Some("硬件管理")),
             (Page::Sync, "灯效同步", "lighting", None),
+            (Page::Firmware, "键盘固件", "keyboard", Some("外设")),
         ];
-        let mut first_peripheral = true;
         if show_cherry {
-            items.push((
-                Page::Keyboard,
-                "CHERRY 键盘",
-                "keyboard",
-                first_peripheral.then_some("外设"),
-            ));
-            first_peripheral = false;
+            items.push((Page::Keyboard, "CHERRY 键盘", "keyboard", None));
         }
         if show_logitech {
-            items.push((
-                Page::Logitech,
-                "PRO X RAPID",
-                "keyboard",
-                first_peripheral.then_some("外设"),
-            ));
+            items.push((Page::Logitech, "PRO X RAPID", "keyboard", None));
         }
         for (page, name, glyph, section) in items {
             if let Some(title) = section {
@@ -167,7 +169,8 @@ impl Desktop {
                         .when(!self.collapsed, |d| d.child(label(title, 12., DIM))),
                 );
             }
-            let active = self.page == page || (self.page == Page::Effects && page == Page::Sync);
+            let active = self.page == page
+                || (matches!(self.page, Page::Effects | Page::Devices) && page == Page::Sync);
             side = side.child(
                 tap(("nav", page as usize), cx, move |s| s.page = page)
                     .h(px(44.))
@@ -211,7 +214,9 @@ impl Desktop {
         let k = ev.keystroke.key.as_str();
         if k == "escape" {
             self.picker = None;
-            if self.confirm_remove {
+            if self.firmware.modal() {
+                self.firmware.cancel();
+            } else if self.confirm_remove {
                 self.confirm_remove = false;
             } else if self.drag.take().is_some() {
                 self.fan.cancel_drag();
@@ -242,6 +247,9 @@ impl Render for Desktop {
         }
         self.last_window_active = window_active;
         if self.page != self.last_page {
+            if self.last_page == Page::Firmware {
+                self.firmware.leave();
+            }
             self.last_page = self.page;
             self.data
                 .set_keyboard_page_active(matches!(self.page, Page::Keyboard | Page::Logitech));
@@ -277,8 +285,10 @@ impl Render for Desktop {
             Page::Fan => self.fans(w, h, cx),
             Page::Sync => self.sync(w, cx),
             Page::Effects => self.effects(w, window, cx),
+            Page::Devices => self.devices_page(w, cx),
             Page::Keyboard => self.keyboard(w, h, window, cx),
             Page::Logitech => self.logitech_keyboard(w, h, window, cx),
+            Page::Firmware => self.firmware_page(cx),
             Page::Settings => self.settings_panel(cx),
         };
         let main = div()
@@ -334,8 +344,10 @@ impl Render for Desktop {
                     .child(self.sidebar(cx))
                     .child(main),
             );
-        if self.confirm_remove || self.picker.is_some() {
-            let dialog = if self.confirm_remove {
+        if self.firmware.modal() || self.confirm_remove || self.picker.is_some() {
+            let dialog = if self.firmware.modal() {
+                self.firmware_dialog(cx)
+            } else if self.confirm_remove {
                 self.remove_service_dialog(cx)
             } else {
                 self.color_dialog(cx)

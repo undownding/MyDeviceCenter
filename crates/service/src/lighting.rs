@@ -11,6 +11,9 @@ use std::{
 
 pub const GRADIENT: usize = 6;
 pub const CROSSFADE: usize = 7;
+// Keep 0 = all ARGB headers for existing lighting.json files.
+pub const FIXED_ONLY: u8 = 5;
+pub const ALL_BOARD_ZONES: u8 = 6;
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -24,7 +27,7 @@ pub struct Targets {
     pub logitech: bool,
     pub memory: bool,
     pub strips: bool,
-    /// Zero selects all headers advertised by the firmware.
+    /// 0 = all strips, 1..=4 = one strip, FIXED_ONLY or ALL_BOARD_ZONES.
     pub header: u8,
     pub leds: u8,
 }
@@ -328,7 +331,7 @@ pub fn validate_effect(effect: Effect) -> io::Result<()> {
 
 pub fn validate(targets: Targets, effect: Effect) -> io::Result<()> {
     if !targets.any()
-        || targets.header > 3
+        || targets.header > ALL_BOARD_ZONES
         || targets.leds > 120
         || (targets.strips && targets.leds == 0)
     {
@@ -431,6 +434,8 @@ pub fn save_logitech_config(path: &Path, config: &LogitechConfig) -> io::Result<
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Status {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_layout: Option<mdc_core::rgb::Layout>,
     pub running: bool,
     pub note: String,
     #[serde(default)]

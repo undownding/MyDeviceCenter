@@ -3,11 +3,15 @@
 #[cfg(windows)]
 pub mod board;
 #[cfg(windows)]
+pub mod dfu;
+#[cfg(windows)]
 pub mod dram;
 #[cfg(windows)]
 pub mod probe;
 #[cfg(windows)]
 pub mod rgb;
+#[cfg(windows)]
+pub mod uf2;
 
 // Both the collector and the SMBus loader trust the manifest built into this
 // binary. The installed application never reads hashes from the install folder.
