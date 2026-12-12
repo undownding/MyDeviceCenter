@@ -8,7 +8,7 @@ mod output;
 pub mod pipe;
 
 pub use host::dispatch;
-pub use install::{install, start, uninstall};
+pub use install::{install, installed_directory, start, uninstall};
 
 use lighting::{Command, Status};
 use mdc_core::board::{FanConfig, Report};
@@ -45,11 +45,13 @@ pub enum BoardReply {
     SetConfig(FanConfig),
 }
 
-fn component(name: &str) -> io::Result<std::path::PathBuf> {
-    let path = std::env::current_exe()?.with_file_name(name);
+fn module_path(name: &str) -> io::Result<std::path::PathBuf> {
+    let path = std::env::current_exe()?
+        .with_file_name("modules")
+        .join(name);
     if !path.is_file() {
         return Err(io::Error::other(format!(
-            "服务缺少 {name}，请准备组件后重新安装服务"
+            "服务缺少 {name}，请重新运行安装包"
         )));
     }
     Ok(path)

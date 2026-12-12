@@ -162,15 +162,15 @@ fn collector_loop(hub: &BoardHub) {
         if !RUNNING.load(Ordering::Acquire) {
             break;
         }
-        let package = match crate::component("LibreHardwareMonitor-0.9.6.zip") {
-            Ok(path) => path,
+        let libs = match std::env::current_exe() {
+            Ok(path) => path.with_file_name("libs"),
             Err(e) => {
                 hub.publish(Err(e.to_string()));
                 sleep_while_running(Duration::from_secs(2));
                 continue;
             }
         };
-        let result = board::watch(&package, |report| {
+        let result = board::watch(&libs, |report| {
             hub.publish(Ok(report.clone()));
             if !RUNNING.load(Ordering::Acquire) {
                 return None;

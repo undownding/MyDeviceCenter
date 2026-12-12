@@ -1,0 +1,27 @@
+MyDeviceCenter includes the following unmodified components from
+https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/tag/v0.9.6
+
+Mozilla Public License 2.0 (MPL-2.0.txt). Source code and release history:
+  LibreHardwareMonitorLib 0.9.6, LibreHardwareMonitor contributors
+  https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/tree/v0.9.6
+  BlackSharp.Core 1.0.7, DiskInfoToolkit 1.1.2, RAMSPDToolkit-NDD 1.4.2, Florian K.
+  https://www.nuget.org/packages/BlackSharp.Core/1.0.7
+  https://www.nuget.org/packages/DiskInfoToolkit/1.1.2
+  https://www.nuget.org/packages/RAMSPDToolkit-NDD/1.4.2
+  https://github.com/Blacktempel/BlackSharp
+  https://github.com/Blacktempel/DiskInfoToolkit
+  https://github.com/Blacktempel/RAMSPDToolkit
+
+Apache License 2.0 (Apache-2.0.txt):
+  HidSharp 2.6.4, Copyright 2010-2025 James F. Bellinger
+  https://www.nuget.org/packages/HidSharp/2.6.4
+
+MIT (Dotnet-MIT.txt):
+  System.Buffers, System.Memory, System.Numerics.Vectors,
+  System.Runtime.CompilerServices.Unsafe, Microsoft Corporation
+  https://github.com/dotnet/runtime
+
+See LHM-third-party.txt for notices from LibreHardwareMonitor, including
+PawnIO.Modules (GNU LGPL 2.1). SmbusI801.bin is the original embedded module.
+  https://github.com/namazso/PawnIO.Modules
+  https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/tree/v0.9.6/LibreHardwareMonitorLib/Resources

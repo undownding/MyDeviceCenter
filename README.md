@@ -1,16 +1,16 @@
 # MyDeviceCenter
 
-在 Windows 上查看 CPU、显卡和主板的实时状态，按温度调节风扇转速，或让机箱、内存和键盘使用同一套灯效。只想看基础读数，解压后直接打开即可。
+在 Windows 上查看 CPU、显卡和主板的实时状态，按温度调节风扇转速，或让机箱、内存和键盘使用同一套灯效。基础监控无需安装硬件服务。
 
-**[下载 Windows x64 便携包](https://github.com/undownding/MyDeviceCenter/releases/latest/download/MyDeviceCenter-win-x64.zip)** · [查看版本说明](https://github.com/undownding/MyDeviceCenter/releases/latest) · [反馈问题](https://github.com/undownding/MyDeviceCenter/issues)
+**[下载 Windows x64 安装包及查看版本说明](https://github.com/undownding/MyDeviceCenter/releases/latest)** · [反馈问题](https://github.com/undownding/MyDeviceCenter/issues)
 
 ![控制面板显示主板型号、CPU 和显卡的温度与频率、风扇转速和外设状态](docs/screenshots/dashboard.png)
 
 ## 第一次使用
 
-1. 下载 `MyDeviceCenter-win-x64.zip`，将整个压缩包解压到一个文件夹。请保留 `mdc-desktop.exe` 旁边的 `target` 文件夹，里面的主板组件无需再次解压。
-2. 双击 `mdc-desktop.exe` 打开 **控制面板**。无需安装服务就能查看 CPU、内存、磁盘使用率和可用的 NVIDIA 显卡数据。读数每秒刷新，`—` 表示暂时读不到数据。
-3. 需要主板传感器、风扇调节或灯效输出时，打开 **监控与服务 → 安装服务**，确认 Windows 管理员提示。服务随系统启动，桌面程序会自动连接。若服务已停止，点击 **启动服务**。
+1. 下载并运行 `MyDeviceCenter-<版本>-x64-Setup.exe`，确认管理员提示，选择安装目录。建议使用默认目录，也可在本机 NTFS 固定磁盘上选择受管理员保护的新目录。
+2. 需要主板传感器、风扇调节或灯效输出时，保留默认勾选的 **安装并启动硬件服务**。只查看 CPU、内存、磁盘使用率和可用的 NVIDIA 显卡数据可取消勾选。
+3. 从开始菜单打开 **MyDeviceCenter**。服务随系统启动，桌面程序会自动连接。以后也可以在 **监控与服务** 中点击 **安装服务** 或 **启动服务**。
 
 主板底层传感器、风扇控制和内存灯效需要另行安装 [PawnIO 驱动](https://pawnio.eu/)。在 **监控与服务** 可查看驱动和设备状态。只调节 CHERRY 键盘或主板 ARGB 灯效时，安装并启动 MyDeviceCenter 服务即可。
 
@@ -51,7 +51,8 @@
 
 ## 更新与卸载
 
-- **更新**　关闭旧版桌面程序，将新版解压到新文件夹。如果安装过服务，在新版 **监控与服务** 中先 **移除服务**，再 **安装服务**，让后台服务也更新到同一版本。
-- **卸载**　如已安装服务，先在 **监控与服务** 中点击 **移除服务** 并确认管理员提示，再退出程序并删除解压目录。移除服务会保留自定义色板。
+- **更新**　关闭桌面程序后运行新版安装包。安装器沿用原路径，先停止硬件服务，更新后恢复原来的运行或停止状态。已移除的服务不会随更新自动装回。
+- **从便携版迁移**　先退出旧版桌面程序。安装包会接管原来的硬件服务。确认新版正常后，可以自行删除原解压目录。
+- **卸载**　退出桌面程序，在 Windows 设置的 **应用 → 已安装的应用** 中卸载 MyDeviceCenter。卸载时移除服务和程序文件，保留风扇和灯效配置。只想关闭后台功能可在 **监控与服务** 中点击 **移除服务**，桌面程序仍可使用。
 
 更多信息见[硬件控制与实测范围](docs/hardware-controls.md)和[源码构建说明](docs/native-desktop.md)。本项目与 ASUS、CHERRY、Logitech 无隶属关系。

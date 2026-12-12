@@ -12,7 +12,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some(mdc_service::SERVICE_ARG) => mdc_service::dispatch()?,
-        Some("--install") => mdc_service::install()?,
+        Some("--install") => mdc_service::install(true)?,
+        Some("--register-stopped") => mdc_service::install(false)?,
         Some("--start") => mdc_service::start()?,
         Some("--uninstall") => mdc_service::uninstall()?,
         Some("--check-board") => service::check()?,

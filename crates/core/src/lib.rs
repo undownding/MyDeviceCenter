@@ -9,6 +9,11 @@ pub mod probe;
 #[cfg(windows)]
 pub mod rgb;
 
+// Both the collector and the SMBus loader trust the manifest built into this
+// binary. The installed application never reads hashes from the install folder.
+#[cfg(windows)]
+const LHM_MANIFEST: &str = include_str!("../../../vendor/LibreHardwareMonitor/manifest.json");
+
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use nvml_wrapper::Nvml;

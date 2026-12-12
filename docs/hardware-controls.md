@@ -2,22 +2,13 @@
 
 ## 安装服务与连接主板
 
-完整解压便携包，或从源码运行 `.\scripts\fetch-lhm.ps1` 和 `.\scripts\build-desktop.ps1 -Release`。正常打开桌面，在 **监控与服务** 点击 **安装服务** 并确认管理员提示。安装程序将 `mdc-desktop.exe` 和已有的硬件组件复制到 `%ProgramFiles%\MyDeviceCenter Service`，将 `MyDeviceCenter` 注册为随系统自动启动的 LocalSystem 服务。Windows 服务控制管理器以 `--service` 参数启动该副本。服务进程不创建窗口。取消安装仍可查看基础读数。已安装但停止时，可点击 **启动服务**。
+运行安装包并勾选 **安装并启动硬件服务**，或从安装目录启动桌面，在 **监控与服务** 点击 **安装服务** 并确认管理员提示。服务名为 `MyDeviceCenter`，使用 LocalSystem 账号自动启动。服务和界面使用同一个 `mdc-desktop.exe`，Windows 服务控制管理器传入 `--service`，进程不创建窗口。仅使用基础读数时可以不装服务。服务已停止时，可点击 **启动服务**。
 
 桌面启动时自动连接已运行的服务。安装或启动服务后也会自动连接。同一时间只接受一个主板监控会话，其他窗口会等待通道释放并自动重试。点击 **停止监控** 或 **取消等待** 后，本次桌面会话暂停自动连接，可点击 **启用主板监控** 恢复。退出桌面会结束本次采集，灯光可继续独立运行。
 
-服务运行或已停止时，均可在 **监控与服务** 点击 **移除服务**。确认移除并批准管理员提示后，服务会停止采集和灯效发送，交还风扇控制并移除服务文件。桌面程序和自定义色板会保留。
+服务运行或已停止时，均可在 **监控与服务** 点击 **移除服务**。确认移除并批准管理员提示后，服务会停止采集和灯效发送，交还风扇控制并注销服务。桌面程序和自定义色板会保留。
 
-从旧版双 EXE 升级或补装组件时，可在新版桌面中先移除服务，再安装服务。也可以关闭桌面，在管理员 PowerShell 中从新版便携包目录运行以下命令。等待移除完成后再安装，以免两个进程同时操作服务目录。
-
-```powershell
-foreach ($action in '--uninstall', '--install') {
-    $p = Start-Process -FilePath .\mdc-desktop.exe -ArgumentList $action -Wait -PassThru
-    if ($p.ExitCode -ne 0) { throw "$action 失败，退出码为 $($p.ExitCode)" }
-}
-```
-
-- 解压便携包时保留 EXE 旁的 `target/LibreHardwareMonitor-0.9.6.zip`。源码构建可用 `.\scripts\fetch-lhm.ps1` 准备此文件。缺少文件时主板监控不可用，HID 灯光仍可独立使用。采集端会在加载前校验 SHA-256。
+- 安装目录的 `libs` 包含监控 DLL，采集端在加载前按内置清单逐个校验 SHA-256。缺少或损坏时请重新运行安装包。
 - 服务依赖 Windows `Winmgmt` 服务以保证开机启动顺序。启动后会自动加载已保存的风扇配置（`%ProgramData%\MyDeviceCenter\fans.json`）与灯效同步配置（`%ProgramData%\MyDeviceCenter\lighting.json`）；若风扇配置处于生效状态，后台会持续维持风扇调速；若存在已保存的灯效配置，服务启动时自动重新应用（对开机初期尚未就绪的设备进行短时重试）。移除服务会停止采集并交还风扇控制，但保留配置与自定义色板。PawnIO 的安装与驱动状态需单独检查。
 
 ## 风扇调节
@@ -76,7 +67,7 @@ TX GAMING B860M WIFI 和 TUF GAMING B660M-PLUS WIFI D4 的控制面板与调节�
 勾选 **内存 RGB** 后选择恒亮、呼吸、闪烁、彩色循环、彩虹、渐变或关闭，点击 **应用到设备**。此操作不需要连接主板监控。服务在首次发送时回读两条内存的颜色；XPG 另校验直接模式，Ballistix 的模式命令寄存器不可用作状态回读。动态灯效期间复用已校验的设备，每帧仅更新实时颜色寄存器，帧间释放总线。若显示回读失败，部分灯珠可能已发生变化。
 
 - 已登记两条 `AX5U6400C3232G-DBROG` 或两条 `BL16G32C16U4BL.16FE` 的配置，各自限制 SMBus 控制器和协议。需安装已匹配的 x64 PawnIO 2.2.0，库路径为 `C:\Program Files\PawnIO\PawnIOLib.dll`。库或模块的 SHA-256 不匹配时拒绝加载。
-- `scripts/fetch-lhm.ps1` 下载后自动提取 `target/SmbusI801.bin`。已有 LibreHardwareMonitor 0.9.6 ZIP 时可以单独运行 `scripts/prepare-smbus.ps1`。便携包包含该模块和原始 ZIP，不会安装驱动。
+- 安装包将内存调色所需的签名模块放在 `modules/SmbusI801.bin`。模块来自[清单锁定的 LibreHardwareMonitor 版本](../vendor/LibreHardwareMonitor/manifest.json)，不包含 PawnIO 驱动。
 - 访问前获取 `Global\Access_SMBUS.HTP.Method` 互斥锁，按协议校验标识和配置，拒绝未知控制器。不写 SPD 或提交掉电保存。XPG 只使用已分配地址；Ballistix 页面检测只读，显式应用灯效时允许为已验证的共享灯控分配空闲独立地址。退出或重启后的颜色由硬件决定。
 - 参考 [PawnIO I801 模块](https://github.com/namazso/PawnIO.Modules/blob/master/SmbusI801.p)、[OpenRGB ENE 识别](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/ENESMBusController/ENESMBusControllerDetect.cpp)与[颜色排列](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/ENESMBusController/ENESMBusController.cpp)。
 
