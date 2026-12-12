@@ -253,7 +253,11 @@ fn collector_command(script: &str) -> Result<Command, String> {
         .creation_flags(0x08000000) // CREATE_NO_WINDOW
         // Windows PowerShell 5.1 needs its own built-in modules even under pwsh 7.
         .env_remove("PSModulePath")
-        .env_remove("MDC_SENSOR_ARCHIVE")
+        .env_remove("MDC_SENSOR_LIBS")
+        .env(
+            "MDC_SENSOR_HASHES",
+            include_str!("../../../vendor/LibreHardwareMonitor/SHA256SUMS"),
+        )
         .env(
             "MDC_FAN_PROFILES",
             serde_json::to_string(PROFILES).map_err(|e| e.to_string())?,
@@ -340,7 +344,7 @@ impl FanCommand {
 /// Keep one LHM session open. Dropping the input pipe also stops the collector
 /// if its parent process exits unexpectedly.
 pub fn watch(
-    package: &std::path::Path,
+    libs: &std::path::Path,
     mut publish: impl FnMut(&mut Report) -> Option<FanCommand>,
 ) -> io::Result<()> {
     let mut report = Report {
@@ -350,7 +354,7 @@ pub fn watch(
     };
     let mut child = sensor_command()
         .map_err(io::Error::other)?
-        .env("MDC_SENSOR_ARCHIVE", package)
+        .env("MDC_SENSOR_LIBS", libs)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -389,6 +393,34 @@ pub fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collector_loads_the_vendored_assemblies_and_rejects_a_bad_digest() {
+        // Run only the loader, without opening any hardware.
+        let script = include_str!("sensors.ps1");
+        let loader = &script[..script.find("    $principal =").unwrap()];
+        let loader = format!(
+            "{loader}\n[void][LibreHardwareMonitor.Hardware.Computer]\n}} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
+        );
+        let libs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/LibreHardwareMonitor/libs")
+            .canonicalize()
+            .unwrap();
+        let mut command = collector_command(&loader).unwrap();
+        command.env("MDC_SENSOR_LIBS", libs);
+        let result = command.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let result = command
+            .env("MDC_SENSOR_HASHES", "00  LibreHardwareMonitorLib.dll")
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("SHA-256 mismatch"));
+    }
 
     #[test]
     fn powershell_collects_only_profile_controls_and_forgets_previous_samples() {

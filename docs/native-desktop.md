@@ -13,16 +13,28 @@ Windows 桌面入口是 `mdc-desktop`。GPUI 0.2.2 负责绘制整个窗口，�
 
 去掉 `-Release` 可构建调试版。若设置了自定义 Cargo 输出目录，以脚本打印的 EXE 路径为准。Release 构建需要 Windows SDK 的 `fxc.exe` 编译 GPUI 着色器。可以将 `GPUI_FXC_PATH` 指向编译器文件。未指定时，构建脚本会先检查工作区的 `target/tools/fxc/fxc.exe`，再交由 GPUI 查找。
 
-| 文件（相对便携包根目录） | 用途 |
+## 构建 Windows 安装包
+
+安装 [Inno Setup 7](https://jrsoftware.org/inno-setup/downloads)（含简体中文语言文件），在工作区根目录运行以下命令。脚本会校验依赖、构建 Release，并使用 Cargo 中的桌面版本号生成 `target/release/MyDeviceCenter-<版本>-x64-Setup.exe`。自定义编译器位置可用 `-Iscc` 参数或 `ISCC_PATH` 环境变量指定；也支持 PATH 和工作区的 `target/tools/inno/ISCC.exe`。
+
+```powershell
+.\scripts\package-desktop.ps1
+```
+
+[依赖目录](../vendor/LibreHardwareMonitor/)已包含从 [LibreHardwareMonitor v0.9.6](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/tag/v0.9.6) 提取的文件。常规构建无需下载 ZIP。只有还原依赖时才运行 `.\scripts\fetch-lhm.ps1`，已有原始 ZIP 时可传入 `-Offline`。更新依赖时同步审核 `SHA256SUMS` 的加载顺序、模块哈希、版本和第三方许可。
+
+| 文件（相对安装目录） | 用途 |
 | --- | --- |
-| `mdc-desktop.exe` | 默认启动原生界面和基础监控，也提供 Windows 硬件服务与服务管理入口。运行时无需 WebView2、`WebView2Loader.dll` 或前端开发服务器。 |
-| `target/LibreHardwareMonitor-0.9.6.zip` | 可选的主板监控依赖。在源码工作区执行 `.\scripts\fetch-lhm.ps1` 下载并校验，保留 ZIP 原样。这个脚本不会安装 PawnIO。 |
-| `target/SmbusI801.bin` | 内存调色所需的签名模块。从已校验的主板依赖包提取，仍需本机安装 PawnIO。 |
-| `design/assets/board.png` | 可选的本机主板线框图。缺图时使用内置矢量图。在装有 Armoury Crate 的本机可通过 `.\scripts\prepare-board.ps1` 准备该图，未经授权不随对外发布包分发。 |
+| `mdc-desktop.exe` | GPUI 桌面及 Windows 服务入口，无需 WebView2。 |
+| `libs/*.dll` | 主板采集使用的 9 个 .NET 程序集，加载前校验同一份字节。 |
+| `modules/SmbusI801.bin` | 内存调色用的已签名模块。PawnIO 驱动需另行安装。 |
+| `licenses/*.txt` | 第三方组件来源、版权及许可声明。 |
 
-在工作区运行时，程序也会从工作区根目录查找上述可选文件。验证便携包时应解压到工作区外的空目录，避免误用开发机已有的资源。
+服务以 LocalSystem 运行。安装器验证目标路径、创建受保护目录，并将安装路径写入 `HKLM\Software\MyDeviceCenter\InstallDir`。普通用户可读取和运行程序。请通过安装包测试服务注册，开发版不能直接注册为系统服务。命令行诊断可从工作区根目录运行 `cargo run -p mdc-cli -- board`。
 
-无参数启动时，桌面先获取当前 Windows 会话的命名互斥锁，再初始化 GPUI。重复启动会查找带有应用标记的主窗口，必要时还原窗口并请求前台激活。服务入口 `--service`、管理命令 `--install`、`--start`、`--uninstall` 和诊断命令 `--check-board`、`--smoke-test` 均独立运行。
+开发时可用 `.\scripts\prepare-board.ps1` 准备可选的 `design/assets/board.png`，该图不随安装包分发，缺图时使用内置矢量图。
+
+无参数启动时，桌面先获取当前 Windows 会话的命名互斥锁，再初始化 GPUI。重复启动会查找带有应用标记的主窗口，必要时还原窗口并请求前台激活。服务入口 `--service`、管理命令 `--install`、`--register-stopped`（升级时保留已停止状态）、`--start`、`--uninstall` 和诊断命令 `--check-board`、`--smoke-test` 均独立运行。
 
 ## 从 WebView2 迁移到 GPUI
 
@@ -63,6 +75,7 @@ if ($p.ExitCode -ne 0) { throw "桌面冒烟测试失败，退出码为 $($p.Exi
 
 依赖筛选应无匹配。冒烟测试通过后仍需观察实际窗口，尤其要检查启动画面和尺寸变化。以下项目记录预期结果，执行时按实际情况勾选。
 
+- [ ] **安装与迁移**　在干净 Windows 上测试默认目录、带空格和中文的自定义目录及旧版迁移。用 `sc.exe qc MyDeviceCenter` 核对 EXE 路径、`--service` 参数与 Winmgmt 依赖。验证升级保留运行、停止、未安装三种状态，移除服务保留 EXE，卸载后保留配置。
 - [ ] **冷启动**　从干净目录启动 Release，确认首屏出现导航、主板图和监控内容，只有一行顶栏。等待多次采样，观察数据刷新且界面可交互。
 - [ ] **单实例**　连续启动多次，确认只有一个主窗口。切到其他页面后最小化，再次启动应还原原窗口并保留页面。最大化时重复启动应保持最大化。关闭后应能重新启动。服务运行时重复上述检查。
 - [ ] **窗口控制**　拖动标题栏空白处，双击最大化、还原，再分别测试最小化、恢复和窗口按钮。缩小窗口及跨不同缩放比例的显示器移动时检查内容与按钮命中位置。有条件时覆盖 100%、125% 和 150% 缩放。

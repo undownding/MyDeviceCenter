@@ -56,6 +56,9 @@ pub fn setup(action: Setup) -> io::Result<()> {
             SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
         },
     };
+    if matches!(action, Setup::Install | Setup::Uninstall) {
+        mdc_service::installed_directory()?;
+    }
     let exe = std::env::current_exe()?;
     let path: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
     let mut info = SHELLEXECUTEINFOW {

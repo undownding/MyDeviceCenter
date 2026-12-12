@@ -49,7 +49,7 @@ fn missing_sensor_package_does_not_hide_the_wmi_result() {
         report["sensors"]["Err"]
             .as_str()
             .unwrap()
-            .contains("fetch-lhm.ps1")
+            .contains("Missing LibreHardwareMonitor libraries")
     );
 }
 

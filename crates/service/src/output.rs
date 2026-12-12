@@ -762,7 +762,7 @@ fn open_targets(
             states.lock().unwrap()[2] = DeviceStatus::Skipped;
             slot_notes[2] = Some("内存不支持此灯效，已跳过".into());
         } else {
-            match dram::Memory::open(crate::component) {
+            match dram::Memory::open(crate::module_path) {
                 Ok(mut memory) => {
                     let info = memory.info();
                     let name = format!("{} 条内存", info.count);
@@ -2107,7 +2107,7 @@ impl Player {
                             }
                         }
                         2 => {
-                            if dram::detect(crate::component).is_ok() {
+                            if dram::detect(crate::module_path).is_ok() {
                                 ProbeOutcome::Ready
                             } else {
                                 ProbeOutcome::Unavailable

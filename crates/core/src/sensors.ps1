@@ -3,40 +3,25 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 try {
-    $path = if ($env:MDC_SENSOR_ARCHIVE) { $env:MDC_SENSOR_ARCHIVE } else { 'target/LibreHardwareMonitor-0.9.6.zip' }
-    if (!(Test-Path -LiteralPath $path)) {
-        throw 'Run scripts/fetch-lhm.ps1 from the workspace root first.'
+    $dir = if ($env:MDC_SENSOR_LIBS) { $env:MDC_SENSOR_LIBS } else { 'vendor/LibreHardwareMonitor/libs' }
+    if (!(Test-Path -LiteralPath $dir -PathType Container)) {
+        throw 'Missing LibreHardwareMonitor libraries. Run from the workspace root or repair the installation.'
     }
-    Add-Type -AssemblyName System.IO.Compression
-    $file = [IO.File]::OpenRead((Resolve-Path -LiteralPath $path).Path)
+    # The host embeds the ordered manifest. Hash and load the exact same bytes.
+    $dir = (Resolve-Path -LiteralPath $dir).ProviderPath
+    $sha = [Security.Cryptography.SHA256]::Create()
     try {
-        $hash = (Get-FileHash -Algorithm SHA256 -InputStream $file).Hash
-        if ($hash -ne '086d9f1b5a99e643edc2cfaaac16051685b551e4c5ac0b32a57c58c0e529c001') {
-            throw 'LibreHardwareMonitor ZIP SHA-256 mismatch.'
-        }
-        $file.Position = 0
-        $zip = [IO.Compression.ZipArchive]::new($file)
-        # Load the pinned .NET Framework assemblies from the same verified file.
-        foreach ($name in @(
-            'System.Runtime.CompilerServices.Unsafe', 'System.Numerics.Vectors',
-            'System.Buffers', 'System.Memory', 'BlackSharp.Core', 'HidSharp',
-            'RAMSPDToolkit-NDD', 'DiskInfoToolkit', 'LibreHardwareMonitorLib'
-        )) {
-            $stream = $zip.GetEntry($name + '.dll').Open()
-            $data = [IO.MemoryStream]::new()
-            try {
-                $stream.CopyTo($data)
-                [void][Reflection.Assembly]::Load($data.ToArray())
-            } finally {
-                $data.Dispose()
-                $stream.Dispose()
+        foreach ($entry in ($env:MDC_SENSOR_HASHES.Trim() -split '\r?\n')) {
+            $hash, $name = $entry -split '\s+', 2
+            $data = [IO.File]::ReadAllBytes([IO.Path]::Combine($dir, $name))
+            if ([BitConverter]::ToString($sha.ComputeHash($data)).Replace('-', '') -ne $hash) {
+                throw ('LibreHardwareMonitor SHA-256 mismatch: ' + $name)
             }
+            [void][Reflection.Assembly]::Load($data)
         }
     } finally {
-        if ($zip) { $zip.Dispose() }
-        $file.Dispose()
+        $sha.Dispose()
     }
-
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     $computer = [LibreHardwareMonitor.Hardware.Computer]::new()
     $computer.IsCpuEnabled = $true
@@ -225,7 +210,7 @@ try {
                 }
             }
             [Console]::WriteLine((ConvertTo-Json -InputObject $sample -Depth 5 -Compress))
-            if (!$env:MDC_SENSOR_ARCHIVE) { break }
+            if (!$env:MDC_SENSOR_LIBS) { break }
             # Stop driving the channels if the host stops sending its heartbeat.
             $next = $reader.ReadLineAsync()
             if (!$next.Wait(6000)) { break }
