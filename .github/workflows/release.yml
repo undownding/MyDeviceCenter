@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.event.created && !github.event.deleted
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check the release tag and pinned libraries
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'Cannot read Cargo metadata.' }
+          foreach ($package in $meta.packages) {
+            if ("v$($package.version)" -cne $env:GITHUB_REF_NAME) {
+              throw "Tag $env:GITHUB_REF_NAME does not match $($package.name) $($package.version)."
+            }
+          }
+          ./scripts/verify-lhm.ps1
+
+      - name: Prepare Windows SDK and Inno Setup
+        shell: pwsh
+        run: |
+          $sdk = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $fxc = Get-ChildItem "$sdk\*\x64\fxc.exe" -File | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'Windows SDK fxc.exe not found.' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          $dir = Join-Path $env:RUNNER_TEMP 'inno'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $setup
+          if ((Get-FileHash -LiteralPath $setup).Hash -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') {
+            throw 'Inno Setup SHA-256 mismatch.'
+          }
+          $argsList = '/PORTABLE=1 /CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="' + $dir + '"'
+          $process = Start-Process -FilePath $setup -ArgumentList $argsList -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or !(Test-Path "$dir\ISCC.exe")) { throw 'Cannot install Inno Setup.' }
+          "ISCC_PATH=$dir\ISCC.exe" >> $env:GITHUB_ENV
+
+      - name: Test the workspace
+        run: cargo test --release --workspace --locked
+
+      - name: Package the x64 installer and checksum
+        shell: pwsh
+        run: |
+          ./scripts/package-desktop.ps1
+          $name = "MyDeviceCenter-$($env:GITHUB_REF_NAME.Substring(1))-x64-Setup.exe"
+          $file = Get-Item -LiteralPath "target/release/$name"
+          $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content -LiteralPath "$($file.FullName).sha256" -Encoding ascii
+          "INSTALLER=$($file.FullName)" >> $env:GITHUB_ENV
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME $env:INSTALLER "$env:INSTALLER.sha256" --verify-tag --title "MyDeviceCenter $env:GITHUB_REF_NAME" --notes-from-tag

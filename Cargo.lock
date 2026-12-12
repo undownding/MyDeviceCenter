@@ -2645,7 +2645,7 @@ dependencies = [
 
 [[package]]
 name = "mdc-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mdc-core",
  "serde_json",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "mdc-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hidapi",
  "libloading",
@@ -2668,7 +2668,7 @@ dependencies = [
 
 [[package]]
 name = "mdc-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel 2.5.0",
  "embed-resource",
@@ -2683,7 +2683,7 @@ dependencies = [
 
 [[package]]
 name = "mdc-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mdc-core",
  "serde",
