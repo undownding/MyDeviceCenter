@@ -144,7 +144,8 @@ fn has_active_instance(connection: &WMIConnection) -> WMIResult<bool> {
         .map(|instance| instance.is_some())
 }
 
-fn hid_interfaces() -> hidapi::HidResult<Vec<HidInterface>> {
+/// Refresh only the USB inventory without repeating the system and driver queries.
+pub fn hid_interfaces() -> hidapi::HidResult<Vec<HidInterface>> {
     let api = HidApi::new()?;
     Ok(api
         .device_list()

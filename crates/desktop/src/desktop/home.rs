@@ -466,9 +466,8 @@ impl Desktop {
                     )
                     .child(group_at(4, "电压", volts, layout.lower_height)),
             );
-        let (show_cherry, show_logitech) = self
-            .lights
-            .display_peripherals(d.cherry_connected(), d.logitech_connected());
+        let show_cherry = d.cherry_connected();
+        let show_logitech = d.logitech_connected();
         let both_keyboards = show_cherry && show_logitech;
         let mini_w = if both_keyboards {
             if small { 56. } else { 84. }
@@ -509,19 +508,11 @@ impl Desktop {
                             )
                             .child(
                                 label(
-                                    format!(
-                                        "{} · {}",
-                                        if d.cherry_connected() {
-                                            "已连接"
-                                        } else {
-                                            "未连接"
-                                        },
-                                        if self.lights.sync[1] {
-                                            "同步预览"
-                                        } else {
-                                            "独立预览"
-                                        }
-                                    ),
+                                    if self.lights.sync[1] {
+                                        "已连接 · 同步预览"
+                                    } else {
+                                        "已连接 · 独立预览"
+                                    },
                                     12.,
                                     MUTED,
                                 )
@@ -562,19 +553,11 @@ impl Desktop {
                             )
                             .child(
                                 label(
-                                    format!(
-                                        "{} · {}",
-                                        if d.logitech_connected() {
-                                            "已连接"
-                                        } else {
-                                            "未连接"
-                                        },
-                                        if self.lights.logitech_synced() {
-                                            "同步预览"
-                                        } else {
-                                            "独立预览"
-                                        }
-                                    ),
+                                    if self.lights.logitech_synced() {
+                                        "已连接 · 同步预览"
+                                    } else {
+                                        "已连接 · 独立预览"
+                                    },
                                     12.,
                                     MUTED,
                                 )
@@ -584,16 +567,18 @@ impl Desktop {
                     .child(icon("go", 13., DIM)),
             );
         }
-        let external = col()
-            .w(px(board_w))
-            .gap(px(PREVIEW_GAP))
-            .flex_none()
-            .child(row().justify_between().child(heading("外设")).child(link(
-                "同步设备",
-                cx,
-                |s| s.page = Page::Sync,
-            )))
-            .child(cards);
+        let external = (show_cherry || show_logitech).then(|| {
+            col()
+                .w(px(board_w))
+                .gap(px(PREVIEW_GAP))
+                .flex_none()
+                .child(row().justify_between().child(heading("外设")).child(link(
+                    "同步设备",
+                    cx,
+                    |s| s.page = Page::Sync,
+                )))
+                .child(cards)
+        });
         let modes = col()
             .flex_1()
             .gap(px(PREVIEW_GAP))
@@ -611,10 +596,13 @@ impl Desktop {
                 .children(self.service_setup_button(cx)),
         );
         if stacked {
-            page = page
-                .child(monitor)
-                .child(modes)
-                .child(row().gap(px(gap)).child(board).child(external));
+            page = page.child(monitor).child(modes).child(
+                row()
+                    .justify_center()
+                    .gap(px(gap))
+                    .child(board)
+                    .children(external),
+            );
         } else {
             page = page
                 .child(row().gap(px(gap)).child(board).child(monitor))
@@ -622,7 +610,7 @@ impl Desktop {
                     row()
                         .items_start()
                         .gap(px(gap))
-                        .child(external)
+                        .children(external)
                         .child(modes),
                 );
         }

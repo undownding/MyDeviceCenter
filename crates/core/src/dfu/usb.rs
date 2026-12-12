@@ -139,6 +139,30 @@ fn unique<'a>(
     Ok(device)
 }
 
+fn check_revision(id: &str, model: Model) -> io::Result<()> {
+    if let Some(product) = model.product {
+        let hardware = property(id, &DEVPKEY_Device_HardwareIds)?;
+        if !hardware.to_ascii_uppercase().ends_with("&REV_0001")
+            || property(id, &DEVPKEY_Device_BusReportedDeviceDesc)? != product
+        {
+            return Err(invalid("无法确认 GMMK Pro Rev1 的版本或布局"));
+        }
+    }
+    Ok(())
+}
+
+fn has_keyboard(devices: &[(String, String)]) -> bool {
+    super::models().any(|model| {
+        matching(devices, model.ids()).any(|(id, _)| check_revision(id, model).is_ok())
+    })
+}
+
+/// Read-only presence check for supported keyboards in normal USB mode.
+/// The shared STM32 bootloader ID alone cannot identify a keyboard.
+pub fn keyboard_connected() -> bool {
+    instances().is_ok_and(|devices| has_keyboard(&devices))
+}
+
 pub(super) fn keyboard_port(model: Model) -> io::Result<String> {
     let devices = instances()?;
     if matching(&devices, ROM).next().is_some() {
@@ -150,14 +174,7 @@ pub(super) fn keyboard_port(model: Model) -> io::Result<String> {
         matching(&devices, model.ids()),
         "未找到与固件 USB 标识一致的键盘，请检查型号、布局和有线模式",
     )?;
-    if let Some(product) = model.product {
-        let hardware = property(id, &DEVPKEY_Device_HardwareIds)?;
-        if !hardware.to_ascii_uppercase().ends_with("&REV_0001")
-            || property(id, &DEVPKEY_Device_BusReportedDeviceDesc)? != product
-        {
-            return Err(invalid("无法确认 GMMK Pro Rev1 的版本或布局"));
-        }
-    }
+    check_revision(id, model)?;
     property(id, &DEVPKEY_Device_LocationPaths)
 }
 
@@ -375,6 +392,21 @@ pub(super) fn transfer_size(mut config: &[u8]) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_supported_application_devices_offer_keyboard_firmware() {
+        assert!(!has_keyboard(&[]));
+        let mut devices = [
+            r"USB\VID_046A&PID_01BC\1",
+            r"USB\VID_046D&PID_C35B\2",
+            r"USB\VID_0483&PID_DF11\3",
+            r"USB\VID_3434&PID_0106&MI_00\4",
+        ]
+        .map(|id| (id.to_owned(), String::new()));
+        assert!(!has_keyboard(&devices));
+        devices[3].0 = r"USB\VID_3434&PID_0106\4".into();
+        assert!(has_keyboard(&devices));
+    }
+
     #[test]
     fn only_whole_usb_devices_match_and_duplicates_are_rejected() {
         let mut ids = vec![

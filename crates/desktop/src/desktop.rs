@@ -36,6 +36,20 @@ enum Page {
     Settings,
 }
 
+type NavItem = (Page, &'static str, &'static str, Option<&'static str>);
+
+fn peripheral_items(firmware: bool, cherry: bool, logitech: bool) -> impl Iterator<Item = NavItem> {
+    [
+        (firmware, Page::Firmware, "键盘固件"),
+        (cherry, Page::Keyboard, "CHERRY 键盘"),
+        (logitech, Page::Logitech, "PRO X RAPID"),
+    ]
+    .into_iter()
+    .filter(|(connected, ..)| *connected)
+    .enumerate()
+    .map(|(i, (_, page, name))| (page, name, "keyboard", (i == 0).then_some("外设")))
+}
+
 struct Desktop {
     data: Telemetry,
     page: Page,
@@ -144,21 +158,17 @@ impl Desktop {
                     .pl(px(19.))
                     .child(icon("menu", 19., MUTED)),
             );
-        let (show_cherry, show_logitech) = self
-            .lights
-            .display_peripherals(self.data.cherry_connected(), self.data.logitech_connected());
-        let mut items: Vec<(Page, &str, &str, Option<&str>)> = vec![
+        let items = [
             (Page::Home, "控制面板", "home", None),
             (Page::Fan, "风扇调节", "fan", Some("硬件管理")),
             (Page::Sync, "灯效同步", "lighting", None),
-            (Page::Firmware, "键盘固件", "keyboard", Some("外设")),
-        ];
-        if show_cherry {
-            items.push((Page::Keyboard, "CHERRY 键盘", "keyboard", None));
-        }
-        if show_logitech {
-            items.push((Page::Logitech, "PRO X RAPID", "keyboard", None));
-        }
+        ]
+        .into_iter()
+        .chain(peripheral_items(
+            self.data.firmware_connected,
+            self.data.cherry_connected(),
+            self.data.logitech_connected(),
+        ));
         for (page, name, glyph, section) in items {
             if let Some(title) = section {
                 side = side.child(
@@ -408,4 +418,34 @@ pub fn run(smoke: bool) -> std::io::Result<()> {
             }
         });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peripherals_show_only_detected_devices_under_one_heading() {
+        let links = |firmware, cherry, logitech| {
+            peripheral_items(firmware, cherry, logitech)
+                .map(|(page, _, _, heading)| (page, heading))
+                .collect::<Vec<_>>()
+        };
+        assert!(links(false, false, false).is_empty());
+        assert_eq!(links(false, true, false), [(Page::Keyboard, Some("外设"))]);
+        assert_eq!(links(false, false, true), [(Page::Logitech, Some("外设"))]);
+        assert_eq!(
+            links(false, true, true),
+            [(Page::Keyboard, Some("外设")), (Page::Logitech, None)]
+        );
+        assert_eq!(links(true, false, false), [(Page::Firmware, Some("外设"))]);
+        assert_eq!(
+            links(true, true, true),
+            [
+                (Page::Firmware, Some("外设")),
+                (Page::Keyboard, None),
+                (Page::Logitech, None),
+            ]
+        );
+    }
 }

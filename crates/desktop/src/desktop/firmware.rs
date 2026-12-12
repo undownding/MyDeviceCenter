@@ -1,11 +1,17 @@
-//! Interactive, one-shot keyboard firmware transfers. No startup discovery,
-//! persisted targets, service privileges or automatic retries.
+//! Interactive, one-shot keyboard firmware transfers. No persisted targets,
+//! service privileges or automatic retries.
 use super::*;
 use mdc_core::{dfu, uf2};
 use std::{
     io,
     path::{Path, PathBuf},
 };
+
+/// Called on the background probe thread. Drop the read-only UF2 handle here.
+/// The interactive flow always detects and verifies its own target.
+pub(super) fn device_connected() -> bool {
+    dfu::keyboard_connected() || uf2::Bootloader::detect().is_ok()
+}
 
 enum Image {
     Uf2(uf2::Image),
