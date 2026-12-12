@@ -544,7 +544,10 @@ struct Attempt {
     retry: Targets,
 }
 
+#[derive(Clone, Default)]
 struct SyncPeripheralHandles {
+    reopen_board: Arc<AtomicBool>,
+    static_notes: Arc<Mutex<[Option<String>; SLOTS]>>,
     cherry_in_sync: Arc<AtomicBool>,
     cherry_handle_held: Arc<AtomicUsize>,
     cherry_hw_lock: Arc<Mutex<()>>,
@@ -909,12 +912,12 @@ fn next_retry_delay(
     })
 }
 
-fn clear_detached_targets(remaining: &mut Targets, sync_flags: Option<(&AtomicBool, &AtomicBool)>) {
-    if let Some((cherry_in_sync, logi_in_sync)) = sync_flags {
-        if !cherry_in_sync.load(Ordering::Acquire) {
+fn clear_detached_targets(remaining: &mut Targets, sync_flags: Option<&SyncPeripheralHandles>) {
+    if let Some(flags) = sync_flags {
+        if !flags.cherry_in_sync.load(Ordering::Acquire) {
             remaining.keyboard = false;
         }
-        if !logi_in_sync.load(Ordering::Acquire) {
+        if !flags.logitech_in_sync.load(Ordering::Acquire) {
             remaining.logitech = false;
         }
     }
@@ -940,13 +943,17 @@ fn play_with_retries(
     targets: Targets,
     effect: Effect,
     active: &AtomicBool,
-    sync_flags: Option<(&AtomicBool, &AtomicBool)>,
+    sync_flags: Option<&SyncPeripheralHandles>,
     retry_delays: &[Duration],
     mut open: impl FnMut(Targets, &AtomicBool) -> Attempt,
     mut live: impl FnMut(String),
 ) -> String {
     let mut remaining = targets;
-    let mut slot_notes: [Option<String>; SLOTS] = Default::default();
+    // A board-only restore replaces slot zero and retains the other devices' results.
+    let mut slot_notes = sync_flags
+        .map(|flags| flags.static_notes.lock().unwrap().clone())
+        .unwrap_or_default();
+    let resending_board = slot_notes[0].is_some();
     let mut outputs: Vec<(usize, Output)> = Vec::new();
     let mut delays = retry_delays.iter().copied();
     let initial = open(remaining, active);
@@ -970,6 +977,9 @@ fn play_with_retries(
                     continue;
                 }
                 match (out.send)(&pixels, 0.) {
+                    Ok(()) if slot == 0 && resending_board => {
+                        slot_notes[slot] = Some(format!("{} 已补发", out.name))
+                    }
                     Ok(()) => slot_notes[slot] = Some(format!("{} 已发送", out.name)),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) => {
@@ -984,6 +994,9 @@ fn play_with_retries(
                 return notes.join(" · ");
             }
             clear_detached_targets(&mut remaining, sync_flags);
+            if let Some(flags) = sync_flags {
+                *flags.static_notes.lock().unwrap() = slot_notes.clone();
+            }
             let summary = join_notes(&slot_notes);
             if !remaining.any() {
                 return summary;
@@ -1020,8 +1033,32 @@ fn play_with_retries(
     let mut pixels = vec![0; usize::from(targets.leds.max(1))];
     let mut previous = None;
     let mut status_dirty = true;
+    let mut board_retry = None;
+    let mut board_delays = STARTUP_RETRY_DELAYS.iter();
     let start = Instant::now();
     while active.load(Ordering::Acquire) {
+        // A retained HID handle can survive sleep with stale direct-mode flags.
+        // Drop the lease before opening a fresh handle on this same playback thread.
+        if targets.strips
+            && sync_flags.is_some_and(|flags| flags.reopen_board.swap(false, Ordering::AcqRel))
+        {
+            outputs.retain(|(slot, _)| *slot != 0);
+            remaining.strips = false;
+            board_delays = STARTUP_RETRY_DELAYS.iter();
+            board_retry = Some(Instant::now());
+        }
+        if board_retry.is_some_and(|at| Instant::now() >= at) {
+            let mut attempt = open(board_only(targets), active);
+            slot_notes[0] = attempt.slot_notes[0].take();
+            outputs.extend(attempt.outputs);
+            board_retry = if attempt.retry.strips {
+                board_delays.next().map(|delay| Instant::now() + *delay)
+            } else {
+                None
+            };
+            previous = None;
+            status_dirty = true;
+        }
         // Evict detached peripherals BEFORE any frame-skip check so standalone
         // commands or Release can reclaim the USB Lease immediately even during
         // slow breathing extrema or brightness == 0.
@@ -1052,7 +1089,7 @@ fn play_with_retries(
             status_dirty = true;
         }
         if outputs.is_empty() {
-            let Some(deadline) = next_retry else {
+            let Some(deadline) = next_retry.into_iter().chain(board_retry).min() else {
                 break;
             };
             if status_dirty {
@@ -1086,6 +1123,9 @@ fn play_with_retries(
                         next_retry = Some(Instant::now() + Duration::from_secs(2));
                     } else if output.still_in_sync() {
                         slot_notes[*slot] = Some(format!("{} 未完成。{e}", output.name));
+                        if *slot == 0 && targets.strips && sync_flags.is_some() {
+                            board_retry = board_delays.next().map(|delay| Instant::now() + *delay);
+                        }
                     }
                 }
                 return false;
@@ -1101,7 +1141,7 @@ fn play_with_retries(
         }
         if outputs.is_empty() {
             status_dirty = true;
-            if next_retry.is_none() {
+            if next_retry.is_none() && board_retry.is_none() {
                 break;
             }
             continue;
@@ -1139,7 +1179,7 @@ fn run(
         targets,
         effect,
         active,
-        Some((&peripherals.cherry_in_sync, &peripherals.logitech_in_sync)),
+        Some(peripherals),
         &[],
         |t, active| open_targets(t, effect, active, states, peripherals),
         live,
@@ -1158,7 +1198,7 @@ fn run_startup(
         targets,
         effect,
         active,
-        Some((&peripherals.cherry_in_sync, &peripherals.logitech_in_sync)),
+        Some(peripherals),
         &STARTUP_RETRY_DELAYS,
         |t, active| open_targets(t, effect, active, states, peripherals),
         live,
@@ -1477,8 +1517,24 @@ fn run_logitech_standalone(
     }
 }
 
+fn board_only(targets: Targets) -> Targets {
+    Targets {
+        keyboard: false,
+        logitech: false,
+        memory: false,
+        ..targets
+    }
+}
+
+struct BoardRestore {
+    config: LightingConfig,
+    peripherals: SyncPeripheralHandles,
+    deadline: Option<Instant>,
+}
+
 #[derive(Default)]
 pub struct Player {
+    board_restore: Option<BoardRestore>,
     config_path: Option<PathBuf>,
     config: Option<LightingConfig>,
     config_save_failed: bool,
@@ -1565,6 +1621,7 @@ impl Player {
             logitech_handle_held: self.logitech_handle_held.clone(),
             logitech_hw_lock: self.logitech_hw_lock.clone(),
             logitech_hw: self.logitech_hw.clone(),
+            ..Default::default()
         }
     }
 
@@ -1694,22 +1751,73 @@ impl Player {
         }));
     }
 
+    fn prepare_sync(&mut self, cfg: LightingConfig, startup: bool) -> SyncPeripheralHandles {
+        let peripherals = self.sync_peripherals(cfg.targets);
+        // Aura acknowledges USB writes, not the resulting LED state. Reassert once
+        // after boot initialization, without keeping the playback worker busy.
+        self.board_restore = cfg.targets.strips.then(|| BoardRestore {
+            config: LightingConfig {
+                targets: board_only(cfg.targets),
+                effect: cfg.effect,
+            },
+            peripherals: peripherals.clone(),
+            deadline: startup.then(|| Instant::now() + Duration::from_secs(10)),
+        });
+        peripherals
+    }
+
+    pub fn poll_board_restore(&mut self, now: Instant, resumed: bool) {
+        if let Some((cfg, peripherals)) = self.due_board_restore(now, resumed) {
+            self.start_sync_restore(cfg, peripherals);
+        }
+    }
+
+    fn due_board_restore(
+        &mut self,
+        now: Instant,
+        resumed: bool,
+    ) -> Option<(LightingConfig, SyncPeripheralHandles)> {
+        let plan = self.board_restore.as_mut()?;
+        if resumed {
+            // Coalesce ResumeAutomatic and ResumeSuspend and let USB enumerate.
+            plan.deadline = Some(now + Duration::from_secs(2));
+        }
+        if now < plan.deadline? {
+            return None;
+        }
+        self.reap_finished();
+        let plan = self.board_restore.as_mut()?;
+        if self.probing || (self.job.is_some() && !plan.config.effect.animated()) {
+            return None;
+        }
+        plan.deadline = None;
+        if self.job.is_some() {
+            plan.peripherals.reopen_board.store(true, Ordering::Release);
+            return None;
+        }
+        Some((plan.config, plan.peripherals.clone()))
+    }
+
+    fn start_sync_restore(&mut self, cfg: LightingConfig, peripherals: SyncPeripheralHandles) {
+        self.start(move |active, note, states| {
+            run_startup(
+                cfg.targets,
+                cfg.effect,
+                active,
+                states,
+                &peripherals,
+                |live| *note.lock().unwrap() = live,
+            )
+        });
+    }
+
     pub fn apply_saved(&mut self) {
         self.user_stopped_sync = false;
         self.user_stopped_logitech = false;
         self.refresh_watch_plan();
         if let Some(cfg) = self.config {
-            let peripherals = self.sync_peripherals(cfg.targets);
-            let _ = self.start(move |active, note, states| {
-                run_startup(
-                    cfg.targets,
-                    cfg.effect,
-                    active,
-                    states,
-                    &peripherals,
-                    |live| *note.lock().unwrap() = live,
-                )
-            });
+            let peripherals = self.prepare_sync(cfg, true);
+            self.start_sync_restore(cfg, peripherals);
         }
         // Only auto-apply standalone Logitech lighting when sync does not already own it.
         // CHERRY persists static/per-key lighting in hardware, so cherry-keyboard.json is never
@@ -2036,6 +2144,7 @@ impl Player {
                 }
             }
             Command::Stop => {
+                self.board_restore = None;
                 self.active.store(false, Ordering::Release);
                 self.cherry_in_sync.store(false, Ordering::Release);
                 self.logitech_in_sync.store(false, Ordering::Release);
@@ -2049,6 +2158,9 @@ impl Player {
                 validate(targets, effect)?;
                 if self.job.is_some() {
                     return Ok(self.busy_status());
+                }
+                if targets.strips {
+                    self.board_restore = None;
                 }
                 let prev_cherry = targets.keyboard.then(|| self.take_cherry_job()).flatten();
                 let prev_logitech = targets.logitech.then(|| self.take_logitech_job()).flatten();
@@ -2078,8 +2190,9 @@ impl Player {
                 let prev_cherry = targets.keyboard.then(|| self.take_cherry_job()).flatten();
                 let prev_logitech = targets.logitech.then(|| self.take_logitech_job()).flatten();
                 self.user_stopped_sync = false;
-                let peripherals = self.sync_peripherals(targets);
-                self.save_config(LightingConfig { targets, effect });
+                let cfg = LightingConfig { targets, effect };
+                let peripherals = self.prepare_sync(cfg, false);
+                self.save_config(cfg);
                 return Ok(self.start(move |active, note, states| {
                     if let Some(job) = prev_cherry {
                         let _ = job.join();
@@ -2891,6 +3004,114 @@ mod tests {
     }
 
     #[test]
+    fn board_restore_coalesces_wake_and_respects_probe_stop_and_new_settings() {
+        let mut player = Player::default();
+        let mut cfg = LightingConfig {
+            targets: Targets {
+                keyboard: true,
+                logitech: true,
+                memory: true,
+                strips: true,
+                header: 2,
+                leds: 37,
+            },
+            effect: Effect::default(),
+        };
+        let flags = player.prepare_sync(cfg, true);
+        let now = Instant::now();
+        let later = |secs| now + Duration::from_secs(secs);
+        assert!(player.due_board_restore(now, false).is_none());
+        player.probing = true;
+        assert!(player.due_board_restore(later(11), false).is_none());
+        player.probing = false;
+        let (restore, _) = player.due_board_restore(later(12), false).unwrap();
+        assert_eq!(target_slots(restore.targets), [true, false, false, false]);
+        assert_eq!(restore.targets.header, 2);
+        assert_eq!(restore.targets.leds, 37);
+        assert_eq!(restore.effect, cfg.effect);
+        assert!(flags.cherry_in_sync.load(Ordering::Acquire));
+        assert!(flags.logitech_in_sync.load(Ordering::Acquire));
+        assert!(player.due_board_restore(later(13), false).is_none());
+
+        assert!(player.due_board_restore(later(20), true).is_none());
+        assert!(player.due_board_restore(later(21), true).is_none());
+        assert!(player.due_board_restore(later(22), false).is_none());
+        assert!(player.due_board_restore(later(23), false).is_some());
+        assert!(player.due_board_restore(later(24), false).is_none());
+
+        player.poll_board_restore(later(25), true);
+        player.command(Command::Stop).unwrap();
+        assert!(player.due_board_restore(later(30), false).is_none());
+        player.poll_board_restore(later(31), true);
+        assert!(player.due_board_restore(later(35), false).is_none());
+
+        player.prepare_sync(cfg, true);
+        cfg.targets.strips = false;
+        player.prepare_sync(cfg, false);
+        player.poll_board_restore(later(40), true);
+        assert!(player.due_board_restore(later(45), false).is_none());
+    }
+
+    #[test]
+    fn animated_restore_reopens_only_argb_even_when_color_is_unchanged() {
+        let targets = Targets {
+            keyboard: false,
+            logitech: false,
+            memory: true,
+            strips: true,
+            header: 0,
+            leds: 20,
+        };
+        let flags = SyncPeripheralHandles::default();
+        let active = Arc::new(AtomicBool::new(true));
+        let mut opens = Vec::new();
+        play_with_retries(
+            targets,
+            Effect {
+                mode: 1,
+                brightness: 0,
+                ..Effect::default()
+            },
+            &active,
+            Some(&flags),
+            &[],
+            |req, _| {
+                opens.push(target_slots(req));
+                let reopen = flags.reopen_board.clone();
+                let stop = active.clone();
+                let first = opens.len() == 1;
+                let out = Output {
+                    name: "ARGB".into(),
+                    reconnect: false,
+                    in_sync: None,
+                    send: Box::new(move |_, _| {
+                        if first {
+                            reopen.store(true, Ordering::Release);
+                        } else {
+                            stop.store(false, Ordering::Release);
+                        }
+                        Ok(())
+                    }),
+                };
+                Attempt {
+                    outputs: vec![(0, out)],
+                    slot_notes: Default::default(),
+                    retry: Targets {
+                        memory: false,
+                        strips: false,
+                        ..req
+                    },
+                }
+            },
+            |_| {},
+        );
+        assert_eq!(
+            opens,
+            [[true, false, true, false], [true, false, false, false]]
+        );
+    }
+
+    #[test]
     fn startup_static_retries_only_failed_targets_and_clears_stale_error() {
         let targets = Targets {
             keyboard: false,
@@ -2905,11 +3126,12 @@ mod tests {
         let mut strip_calls = 0;
         let mut mem_calls = 0;
         let mut updates = Vec::new();
+        let flags = SyncPeripheralHandles::default();
         let note = play_with_retries(
             targets,
             effect,
             &active,
-            None,
+            Some(&flags),
             &[Duration::from_millis(5), Duration::from_millis(5)],
             |req, _| {
                 let mut outputs = Vec::new();
@@ -2956,6 +3178,34 @@ mod tests {
         assert!(updates[0].contains("3 路 ARGB 已发送"));
         assert!(updates[0].contains("SMBus 忙"));
         assert_eq!(note, "3 路 ARGB 已发送 · 2 条内存颜色回读一致");
+        let restored = play_with_retries(
+            Targets {
+                memory: false,
+                ..targets
+            },
+            effect,
+            &active,
+            Some(&flags),
+            &[],
+            |req, _| Attempt {
+                outputs: vec![(
+                    0,
+                    Output {
+                        name: "ARGB 1".into(),
+                        reconnect: false,
+                        in_sync: None,
+                        send: Box::new(|_, _| Ok(())),
+                    },
+                )],
+                slot_notes: Default::default(),
+                retry: Targets {
+                    strips: false,
+                    ..req
+                },
+            },
+            |_| {},
+        );
+        assert_eq!(restored, "ARGB 1 已补发 · 2 条内存颜色回读一致");
     }
 
     #[test]
@@ -3606,7 +3856,10 @@ mod tests {
                 },
                 effect,
                 &active_worker,
-                Some((&AtomicBool::new(false), &in_sync_worker)),
+                Some(&SyncPeripheralHandles {
+                    logitech_in_sync: in_sync_worker.clone(),
+                    ..Default::default()
+                }),
                 &[],
                 |req, _| Attempt {
                     outputs: initial.take().into_iter().map(|o| (3, o)).collect(),
@@ -3791,6 +4044,7 @@ mod tests {
             logitech_handle_held: Arc::new(AtomicUsize::new(0)),
             logitech_hw_lock: Arc::new(Mutex::new(())),
             logitech_hw: LogitechHwState::default(),
+            ..Default::default()
         };
         let attempt = open_targets(
             Targets {
