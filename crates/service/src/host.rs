@@ -13,14 +13,15 @@ use std::{
 use windows_service::{
     define_windows_service,
     service::{
-        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
-        ServiceType,
+        PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
+        ServiceStatus, ServiceType,
     },
     service_control_handler::{self, ServiceControlHandlerResult},
     service_dispatcher,
 };
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
+static RESUMED: AtomicBool = AtomicBool::new(false);
 define_windows_service!(service_main, entry);
 
 pub fn dispatch() -> windows_service::Result<()> {
@@ -33,6 +34,12 @@ fn entry(_: Vec<OsString>) {
             ServiceControl::Stop | ServiceControl::Shutdown => {
                 RUNNING.store(false, Ordering::Release)
             }
+            ServiceControl::PowerEvent(
+                PowerEventParam::ResumeAutomatic
+                | PowerEventParam::ResumeSuspend
+                | PowerEventParam::ResumeCritical,
+            ) => RESUMED.store(true, Ordering::Release),
+            ServiceControl::PowerEvent(_) => {}
             ServiceControl::Interrogate => {}
             _ => return ServiceControlHandlerResult::NotImplemented,
         }
@@ -43,7 +50,9 @@ fn entry(_: Vec<OsString>) {
     let mut status = ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::Running,
-        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        controls_accepted: ServiceControlAccept::STOP
+            | ServiceControlAccept::SHUTDOWN
+            | ServiceControlAccept::POWER_EVENT,
         exit_code: ServiceExitCode::Win32(0),
         checkpoint: 0,
         wait_hint: Duration::ZERO,
@@ -215,8 +224,13 @@ fn serve(ready: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         // The lighting job belongs to the service, independent of either pipe connection.
         output.apply_saved();
         output.start_watcher();
-        let result = lights.listen(&RUNNING, |peer| {
-            crate::serve_lights(peer, &RUNNING, |command| output.command(command))
+        let result = lights.listen_with_poll(&RUNNING, |peer| {
+            if let Some(peer) = peer {
+                crate::serve_lights(peer, &RUNNING, |command| output.command(command))
+            } else {
+                output.poll_board_restore(Instant::now(), RESUMED.swap(false, Ordering::AcqRel));
+                Ok(())
+            }
         });
         RUNNING.store(false, Ordering::Release);
         hub.changed.notify_all();

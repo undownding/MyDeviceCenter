@@ -116,8 +116,18 @@ impl Pipe {
         running: &AtomicBool,
         mut session: impl FnMut(&mut Self) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.listen_with_poll(running, |peer| peer.map_or(Ok(()), &mut session))
+    }
+
+    /// Poll service work on the same thread as commands, even with no client connected.
+    pub(crate) fn listen_with_poll(
+        &mut self,
+        running: &AtomicBool,
+        mut poll: impl FnMut(Option<&mut Self>) -> io::Result<()>,
+    ) -> io::Result<()> {
         let handle = self.0.as_raw_handle();
         while running.load(Ordering::Acquire) {
+            poll(None)?;
             // SAFETY: synchronous nonblocking pipe remains open until this method returns.
             if unsafe { ConnectNamedPipe(handle, null_mut()) } != 0 {
                 // PIPE_NOWAIT can report success when entering the listening state.
@@ -130,7 +140,7 @@ impl Pipe {
                     continue;
                 }
                 Some(ERROR_PIPE_CONNECTED) => {
-                    let _ = session(self);
+                    let _ = poll(Some(self));
                 }
                 Some(ERROR_NO_DATA) => {}
                 _ => return Err(error),
