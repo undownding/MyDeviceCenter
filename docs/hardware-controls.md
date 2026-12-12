@@ -22,7 +22,32 @@ TX GAMING B860M WIFI 和 TUF GAMING B660M-PLUS WIFI D4 的控制面板与调节�
 - **TX GAMING B860M WIFI**（`Nuvoton NCT6701D`）：`CPU Fan`、`Chassis Fan 1` 至 `Chassis Fan 3` 和 `AIO Pump` 有独立控制记录（控制索引 0、1、2、3、6）；`CPU Optional Fan` 只显示转速；原第 5 路（索引 4）桌面隐藏，`mdc board` 仍保留原始读数。
 - **TUF GAMING B660M-PLUS WIFI D4**（`Nuvoton NCT6798D`）：`CPU Fan`、`Chassis Fan 1` 至 `Chassis Fan 3` 和 `AIO Pump` 有独立控制记录（控制索引 0、1、3、4、5）；`CPU OPT Fan` 只显示转速；原第 7 路（索引 6）桌面隐藏，`mdc board` 仍保留原始读数。
 
-当前写入范围限于已适配主板对应的 Super I/O 芯片与上述控制索引。控制请求范围为 0% 至 100%，并尊重接口的最低值。CPU 包温达到 75 °C 时下限升至 75%，达到 85 °C 时请求全速。这些是本程序的保护阈值。
+写入限于已适配主板对应的 Super I/O 芯片和控制索引。控制请求范围为 0% 至 100%，并尊重接口的最低值。CPU 包温达到 75 °C 时下限升至 75%，达到 85 °C 时请求全速。这些是本程序的保护阈值。
+
+### 扩展风扇适配
+
+在原有两块实测主板之外，按项目锁定的 LibreHardwareMonitor 0.9.6 的[产品名表](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/Motherboard/Identification.cs)和[主板传感器表](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/Motherboard/SuperIOHardware.cs)整理了以下候选。按 SMBIOS 产品名计数，同一型号可能有多个名称。新增配置均待实机验证。
+
+| 厂商 | 调速候选产品名数 | 示例 |
+| --- | ---: | --- |
+| ASUS | 26 | TUF GAMING B760M-PLUS WIFI D4、PRIME B650-PLUS、ROG MAXIMUS Z690 HERO |
+| ASRock | 8 | B850M Steel Legend WiFi、X870E Taichi、X870E Nova WiFi |
+| Gigabyte | 63 | B450M DS3H、B650 AORUS ELITE AX、Z790 GAMING X AX、X870E AORUS PRO |
+| MSI | 5 | B450-A PRO (MS-7B86)、MPG Z390 GAMING EDGE AC (MS-7B17) |
+| Biostar | 2 | B660GTN、X670E VALKYRIE |
+
+在 Windows 仓库根目录运行以下命令，按本机完整板名查看编译进程序的配置。`fan-profiles` 本身不访问硬件。`headers` 从索引 0 开始，`controls` 给出可调速候选索引。`mdc board 0` 的 `sensors` 才是实时检测结果。非 ASUS 主板可以忽略 ASUS 专属 `fan_policy` 查询的错误。
+
+```powershell
+$model = (Get-CimInstance Win32_BaseBoard).Product
+$profiles = cargo run --quiet --locked -p mdc-cli -- fan-profiles | ConvertFrom-Json
+$profiles | Where-Object { $_.models -contains $model }
+```
+
+- 新增调速通道同时核对板名、芯片名、LHM 设备路径、原始索引、风扇名和控制名。仅有 `Fan #1` 之类的编号不会开放调速。水泵、可接泵的混用接口、CPU OPT 和芯片组风扇保留只读。实际写入还要求管理员采集、唯一控制接口、正转速及有效 CPU 温度。
+- 温度来源包含 Intel `CPU Package` 与 [AMD Zen 控制温度](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/Cpu/Amd17Cpu.cs)。同时读到 Tctl 和 Tdie 时使用较高的有效值，不用单个 CCD 代替包温。主板温度按每个配置绑定的路径读取。
+- 另有 18 个 MSI 产品名使用 NCT6687D 或 NCT6687D-R，只提供监控。[0.9.6 的驱动](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/Motherboard/Lpc/Nct677X.cs#L1193-L1279)在这些芯片上无法保证恢复初始模式位，部分系统风扇会改写七个曲线点却只备份一个值。
+- 桌面保存调速配置时会记录采集器报告的板名。更换主板后需重新选择预设。旧版无板名的配置仅在原有两块主板上沿用。请同步更新桌面与服务。
 
 服务在后台持有当前 `FanConfig` 并持久化到 `%ProgramData%\MyDeviceCenter\fans.json`（桌面端启动时只读加载，修改统一经命名管道交由服务落盘）。只要服务运行且配置处于启用状态，关闭桌面窗口不会释放风扇控制；点击 **恢复主板自动控制** 或停止/移除服务时，采集脚本会调用 LibreHardwareMonitor 的 [IControl.SetDefault](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/IControl.cs) 交回全部已接管风扇的控制权。如果界面提示配置未保存，当前服务仍会执行恢复自动控制的请求，但下次启动可能重新加载旧配置。进程被强制终止时无法保证清理代码执行。首次使用应在现场观察温度与转速，确认恢复自动控制有效。
 
@@ -37,7 +62,71 @@ TX GAMING B860M WIFI 和 TUF GAMING B660M-PLUS WIFI D4 的控制面板与调节�
 
 运行 `cargo test --workspace --locked --all-targets` 检查型号隔离、采集脚本、模拟总线和灯效输出。模拟测试不能确认真实接线或灯珠顺序。
 
+## 扩展灯光与键盘
+
+**灯效同步 → 扩展设备** 提供两种按需检测方式。覆盖范围由 Windows 或 OpenRGB 实际返回的设备、模式和灯珠决定。扫描不会发送颜色。两种方式均在交互用户进程运行，不经过 LocalSystem 服务。每种来源最多 64 台设备，每台最多 4096 颗灯珠。
+
+- **Windows 动态光效**　通过 [LampArray](https://learn.microsoft.com/en-us/uwp/api/windows.devices.lights.lamparray) 读取位置、最小更新间隔和可用的虚拟键映射。只查询灯光输出映射，不捕获按键。窗口在前台时应用，切换应用后控制权由 [Windows 动态光效设置](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/lighting-dynamic-lamparray) 决定。未获得控制权时等待，不更改系统设置。
+- **OpenRGB**　手动启动本机 SDK 服务器，默认端口 `127.0.0.1:6742`。客户端按 [SDK 协议](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Documentation/OpenRGBSDK.md) 协商版本 3，需要服务端支持该版本。先在 OpenRGB 配好灯区长度。按[自定义模式优先级](https://github.com/CalcProgrammer1/OpenRGB/blob/master/RGBController/RGBController.cpp)检查 Direct、Custom、Static，要求首个匹配模式支持逐灯且未声明自动保存。不会调用硬件保存、修改灯区长度或重新扫描命令。已发送表示报文写入成功，SDK 不确认实物颜色。列表变化、身份不符或断线时请重新检测。
+- **逐灯和逐键**　展开 **配色**，选择画笔后点击灯珠。可用的完整键盘矩阵按行列排布，布局不完整时按灯珠编号分页。使用 **全部** 打底，再选 **WASD** 或 **方向键** 突出显示已识别的键。取消逐灯模式时点 **改用同步灯效**。设备只提供分区时只能按区控制。
+- **保存和停止**　**保存配色** 将颜色数组存入 `%LOCALAPPDATA%\MyDeviceCenter\lighting-drafts`，根据设备身份和布局匹配草稿。重新检测时不自动开始播放。扩展设备使用桌面时钟，和服务内的原生动画可能存在相位差。退出桌面或停止扩展输出后，灯光由设备或上游软件决定，不保证恢复上一个颜色。
+
+## 品牌键盘固件
+
+**外设 → 键盘固件** 支持以下 STM32 键盘的单个 QMK 应用镜像（`.bin`）。共 95 条匹配记录，按 USB 标识、版本或布局区分，包含同一型号的多个固件 ID。灯效是否可用与固件适配无关。
+
+| 品牌 | 已登记的版本 | 主控和记录数 |
+| --- | --- | --- |
+| [Keychron](https://github.com/qmk/qmk_firmware/tree/261e936c14c7b732a2fd6c9bd2a5ac4f405a987f/keyboards/keychron) | Q0、Q0 Plus、Q1 V2、Q2、Q3、Q4 ISO、Q5–Q10、Q12、Q60、Q65、V1–V8、V10 的指定布局和旋钮版本。未包含 Pro、Max、HE | STM32L432，81 条 |
+| [NuPhy](https://github.com/nuphy-src/qmk_firmware/tree/f1856912d603800eaca227ae2e1c5c8548fdf261/keyboards/nuphy) | Air60 V2、Air75 V2、Air96 V2、Gem80、Halo65 V2、Halo75 V2、Halo96 V2、Kick75 的 ANSI 版本。Air 三款各包含一个[额外固件 ID](https://github.com/ablasik/nuphy-qmk/releases/tag/v1.2.6)，当前键盘与待写固件仍须同 ID | STM32F072，11 条 |
+| [Glorious](https://github.com/qmk/qmk_firmware/tree/261e936c14c7b732a2fd6c9bd2a5ac4f405a987f/keyboards/gmmk/pro) | GMMK Pro Rev1 ANSI、ISO，严格匹配 QMK 的版本号 `0001` 和布局字符串。Rev2 使用 WB32，即使 USB 标识相同也不支持 | STM32F303，2 条 |
+| [Drop](https://github.com/qmk/qmk_firmware/blob/261e936c14c7b732a2fd6c9bd2a5ac4f405a987f/keyboards/drop/sense75/keyboard.json) | SENSE75 | STM32F303，1 条 |
+
+1. 备份键位并准备厂商恢复工具和原厂固件。从可信来源获取与型号、PCB、旋钮和布局一致的键盘主控固件。**不要使用无线模块、接收器、引导程序或整片备份。** 选择解压后的 `.bin`，核对页面显示的型号和 SHA-256。裸文件的结构检查不能证明来源或排除所有损坏。
+2. 键盘保持正常有线模式，点击 **识别键盘**。只连接一台匹配型号，先断开其他 DFU 设备。应用记录 Windows USB 物理端口。已经处于 DFU 或无法正常启动的设备请使用厂商恢复工具。
+3. 保持同一端口，按厂商说明让键盘进入 DFU，例如参考 [Keychron 刷写说明](https://help-center.keychron.com/en-us/article/36489941127703-how-to-flash-the-keyboard-firmware-with-the-qmk-toolbox)。关闭其他刷写软件，点击 **检测 DFU**。Windows 需要为引导设备提供可用的 WinUSB 驱动，应用不会替换驱动。
+4. 检查目标后点击 **核对写入信息 → 已核对，开始写入**。保持 USB 连接和供电。程序会先在原应用中核对 USB 描述符，再按页写入并回读。失败时不会自动重试或回滚，若已开始擦除，请保持连接并按厂商说明恢复。重启后通过 USB 测试键盘。
+
+程序仅匹配同端口唯一的 `0483:DF11`，依照 [ST AN3156](https://www.st.com/resource/en/application_note/an3156-how-to-use-usb-dfu-protocol-in-bootloader-on-stm32-mcus-stmicroelectronics.pdf) 处理 DfuSe。仅接受内部闪存的接口 0、备用设置 0，起始地址 `0x08000000`，页大小 2 KiB，传输块 1 或 2 KiB。末尾保留 8 KiB，仅擦除应用镜像占用的页，不解除读保护，不整片擦除。固件执行后仍可能重置设置。无法识别原应用、只写不可读或闪存布局不符合预期时停止。
+
+在仓库根目录列出全部匹配项或离线检查本地文件。命令行不提供写入操作。
+
+```powershell
+cargo run --locked -p mdc-cli -- dfu-profiles
+cargo run --locked -p mdc-cli -- dfu-check ".\keyboard.bin"
+```
+
+已离线识别 29 份样本，包括 [Keychron Q 系列](https://www.keychron.com/pages/firmware-and-json-files-of-the-keychron-qmk-keyboards)的 16 份和 [V1、V2、V3](https://www.keychron.com/pages/firmware-and-json-files-of-the-keychron-qmk-v-and-v-max-series-keyboards) 的 8 份厂商固件、NuPhy Air V2 的[三份社区固件](https://github.com/ablasik/nuphy-qmk/releases/tag/v1.2.6)和[一份 VIA 固件](https://github.com/ryodeushii/qmk-firmware/releases/tag/ryo-1.1.4)，以及 [GMMK Pro Rev1 ANSI](https://github.com/aerodomigue/gmmk_pro_qmk/releases/tag/V1.0.0) 的一份社区固件。样本用于格式测试，不随软件分发。Drop 依据 QMK 定义及模拟测试适配。**四个品牌均未进行实机刷写验证。**
+
+## 客制化键盘固件
+
+打开侧栏 **外设 → 键盘固件**。桌面直接写入用户选定的本地 [UF2](https://github.com/microsoft/uf2) 应用固件，无需安装服务、驱动或编译工具。支持范围按引导程序和固件布局判断，键盘灯光支持与刷写资格相互独立。
+
+| 控制器 | 引导盘卷标与 Board-ID | 接受的地址区间（不含上界） |
+| --- | --- | --- |
+| [RP2040](https://docs.qmk.fm/flashing#raspberry-pi-rp2040-uf2)，如 QMK / Vial | `RPI-RP2`，`RPI-RP2` | `0x10000000` 至 `0x10200000`，另检查 boot2 CRC。程序不能确定板载闪存实际容量。 |
+| [nice!nano](https://github.com/adafruit/Adafruit_nRF52_Bootloader/blob/master/src/boards/nice_nano/board.h) nRF52840，如 ZMK | `NICENANO`，`nRF52840-nicenano` | [S140 v6 从 `0x26000` 开始，v7 从 `0x27000` 开始](https://github.com/adafruit/Adafruit_nRF52_Bootloader#making-your-own-uf2)。上界均为 `0xEC000`。 |
+
+1. 从键盘厂商或自己的构建产物中准备正确的应用固件，保留原厂固件并备份键位。解压后点击 **选择 .uf2 文件**。若发布者提供了 SHA-256，请与页面摘要逐字核对。摘要本身不能证明文件来源。
+2. 用 USB 数据线只连接待刷写的键盘或[分体键盘的一侧](https://zmk.dev/docs/user-setup#flash-uf2-files)。按该键盘的说明进入引导模式，等资源管理器出现引导盘后点击 **检测引导盘**。
+3. 点击 **核对写入信息**。检查文件名、主控、目标盘、PCB 版本、闪存容量及左右侧。**同一主控可以用在多款键盘上，程序无法判断 PCB 或左右侧。** 确认无误才点击 **已核对，开始写入**。写入会覆盖原固件，可能清除设置。写入期间不要断电、拔线或结束进程。
+4. 传输结束后等待键盘重启，通过 USB 测试按键。引导盘可能在传输末尾自动消失。主机端无法验证设备是否已成功启动，遇到传输结果不确定时先检查键盘状态。另一侧需重新选择对应文件并单独检测。
+
+UF2 通道只接受带芯片系列标识、地址连续、每块有 256 字节数据的标准应用镜像。程序检查块数、地址、初始栈及复位入口，保留检查过的文件内容。只允许一个受支持卷标的可移动 FAT 引导盘，写入前复核卷标、卷 GUID、序列号、盘符及原先打开的 `INFO_UF2.TXT`。只在该卷根目录新建 `MDC.UF2`，已有同名文件时停止。无自动重试、开机写入或自动回滚。不支持 `.hex`、引导程序更新或 VIA 在线改键。指定型号的 `.bin` 文件请参阅[品牌键盘固件](#品牌键盘固件)。
+
+在仓库根目录也可只检查文件，不访问引导盘或写入设备。
+
+```powershell
+cargo run --locked -p mdc-cli -- uf2-check ".\keyboard.uf2"
+```
+
+离线验证覆盖 [Corne v4.1 与 Lily58 Pro 的 Vial 样本](https://github.com/ericklv/qmk-vial)及 [Corne 的两侧 nice!nano v2 ZMK 样本](https://github.com/McIntech/zmk/tree/production/firmware)。仅检查格式，无实机刷写记录。样本不随程序分发。
+
 ## 原生灯光与实测范围
+
+按 OpenRGB 的 [Aura 主板检测表](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/AsusAuraUSBController/AsusAuraUSBController/AsusAuraUSBControllerDetect.cpp)及[分区协议](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/AsusAuraUSBController/AsusAuraUSBController/AsusAuraMainboardController.cpp)，支持 ASUS `0B05` 的 `18F3`、`1939`、`19AF`、`1AA6` 和 `1BED`。只有 `19AF` 已有实测记录。仅检查厂商自定义 HID 集合，`19AF` 还需 `FF72:00A1`。打开后核对 `0xEC` 报告格式、固件和分区回复。多个接口同时匹配时拒绝写入。
+
+服务只读探测后，**同步灯效** 页按固件报告显示最多四路 ARGB、**仅板载** 和 **板载 + ARGB**。ARGB 的 **全部** 仍只选择所有接针，旧配置不会自动接管板载灯区。板载灯数按固件确定，最多 20 颗，普通 RGB 接针计入该灯区。每个灯区分别计算渐变。
 
 在 **灯效同步 → 同步设备** 选择目标，切到 **同步灯效** 编辑颜色和亮度，再点 **应用到设备**。CHERRY 页面也能单独应用整盘灯效。主板和键盘由 Rust 的 `hidapi` 直接控制，内存由服务经 PawnIO 访问。运行时无需 Aura SDK 或 OpenRGB。温度和转速传感器只提供读数。
 
@@ -162,7 +251,7 @@ cargo run --locked -p mdc-core --example rgb_test -- --probe-logitech
 
 ### 协议与复测
 
-本机 CHERRY 的两个厂商集合都有 `FF1C:0092` 用途。仅选报告 ID 为 4、含 63 字节负载的集合，跳过 9 字节短报告和普通键盘输入集合。主板使用 `FF72:00A1` 的 65 字节报告。打开后核对固件和配置表，再按分区发送颜色，每包最多 20 颗。协议参考 OpenRGB 的 [ASUS USB 传输](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/AsusAuraUSBController/AsusAuraUSBController/AsusAuraUSBController.cpp)、[主板分区](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/AsusAuraUSBController/AsusAuraUSBController/AsusAuraMainboardController.cpp)和 [CHERRY 模式报文](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/CherryKeyboardController/CherryKeyboardController.cpp)。
+本机 CHERRY 的两个厂商集合都有 `FF1C:0092` 用途。仅选报告 ID 为 4、含 63 字节负载的集合，跳过 9 字节短报告和普通键盘输入集合。本机 `0B05:19AF` 主板使用 `FF72:00A1` 的 65 字节报告。打开后核对固件和配置表，再按分区发送颜色，每包最多 20 颗。协议参考 OpenRGB 的 [ASUS USB 传输](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/AsusAuraUSBController/AsusAuraUSBController/AsusAuraUSBController.cpp)、[主板分区](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/AsusAuraUSBController/AsusAuraUSBController/AsusAuraMainboardController.cpp)和 [CHERRY 模式报文](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/CherryKeyboardController/CherryKeyboardController.cpp)。
 
 下面两条命令会实际改变灯光。按需单独运行，主板测试会依次点亮固件报告的固定灯区和各接针前 20 颗灯珠。普通测试不会执行这些操作。
 

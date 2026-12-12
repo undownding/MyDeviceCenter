@@ -22,6 +22,10 @@ fn rejects_invalid_arguments() {
         ["snapshot", "-1"],
         ["probe", "extra"],
         ["board", "256"],
+        ["fan-profiles", "extra"],
+        ["uf2-check", "keyboard.hex"],
+        ["dfu-check", "keyboard.uf2"],
+        ["dfu-profiles", "extra"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_mdc"))
             .args(args)
@@ -31,6 +35,39 @@ fn rejects_invalid_arguments() {
         assert!(output.stdout.is_empty());
         assert!(!output.stderr.is_empty());
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn dfu_catalog_reports_keyboard_ids_and_shared_layouts() {
+    let models: Vec<Value> = serde_json::from_str(&run(&["dfu-profiles"])).unwrap();
+    let names = |vid: u16, pid: u16| {
+        models
+            .iter()
+            .filter(|m| m["vid"] == vid && m["pid"] == pid)
+            .map(|m| m["name"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(0x3434, 0x0311), ["Keychron V1 ANSI 旋钮"]);
+    assert_eq!(names(0x320f, 0x5044).len(), 2);
+    assert!(names(0x0483, 0xdf11).is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn catalog_lists_named_fans_with_separate_read_only_channels() {
+    let catalog: Vec<Value> = serde_json::from_str(&run(&["fan-profiles"])).unwrap();
+    let profile = catalog
+        .iter()
+        .find(|p| {
+            p["models"]
+                .as_array()
+                .unwrap()
+                .contains(&Value::from("Gigabyte B650 AORUS ELITE AX"))
+        })
+        .unwrap();
+    assert_eq!(profile["headers"][4], "System Fan #4 / Pump");
+    assert_eq!(profile["controls"], serde_json::json!([0, 1, 2, 3]));
 }
 
 #[cfg(windows)]

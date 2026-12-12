@@ -87,6 +87,12 @@ pub struct HidInterface {
     pub usage: String,
 }
 
+impl HidInterface {
+    pub fn is_aura_board(&self) -> bool {
+        self.device == "ASUS Aura"
+    }
+}
+
 pub fn run() -> Report {
     let wmi = WMIConnection::with_namespace_path(r"ROOT\WMI").map_err(|e| e.to_string());
     let (inputs, active) = match wmi {
@@ -145,7 +151,9 @@ fn hid_interfaces() -> hidapi::HidResult<Vec<HidInterface>> {
         .filter_map(|info| {
             let (vid, pid) = (info.vendor_id(), info.product_id());
             let device = match (vid, pid) {
-                (0x0b05, 0x19af) => "ASUS Aura",
+                _ if crate::rgb::aura_mainboard(vid, pid, info.usage_page(), info.usage()) => {
+                    "ASUS Aura"
+                }
                 (0x046a, 0x01bc) => "CHERRY MX 1.1 TKL",
                 (0x046d, 0xc35b) => "Logitech PRO X TKL RAPID",
                 _ => return None,

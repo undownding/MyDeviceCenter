@@ -4,9 +4,9 @@ use mdc_core::rgb::{
     logitech::{PRO_X_RAPID_KEYS, PRO_X_RAPID_LAYOUT},
 };
 use mdc_service::lighting::{
-    CROSSFADE, CherryConfig, DeviceStatus, Effect, GRADIENT, LightingConfig, LogitechConfig,
-    Targets, load_cherry_config, load_config, load_logitech_config, scale,
-    service_cherry_config_path, service_config_path, service_logitech_config_path,
+    ALL_BOARD_ZONES, CROSSFADE, CherryConfig, DeviceStatus, Effect, FIXED_ONLY, GRADIENT,
+    LightingConfig, LogitechConfig, Targets, load_cherry_config, load_config, load_logitech_config,
+    scale, service_cherry_config_path, service_config_path, service_logitech_config_path,
 };
 
 fn device_status(status: DeviceStatus, fallback: &'static str) -> &'static str {
@@ -124,7 +124,7 @@ fn effect_name(e: Effect) -> &'static str {
 pub const SWATCH: [u32; 8] = [
     RED, 0xff8619, 0xffd400, 0x3ff5ae, 0x12e1ed, 0x4966ff, 0xbc43fe, 0xffffff,
 ];
-const DEVICES: [&str; 3] = ["主板 ARGB", "CHERRY 键盘", "内存 RGB"];
+const DEVICES: [&str; 3] = ["主板灯光", "CHERRY 键盘", "内存 RGB"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Peripheral {
@@ -283,7 +283,7 @@ pub struct Lights {
     connected: [bool; 3],
     pub visible: [bool; 3],
     header: u8,
-    shared: Effect,
+    pub(super) shared: Effect,
     local: Effect,
     edit_b: bool,
     per_key: bool,
@@ -580,8 +580,20 @@ impl Lights {
         self.mark_dirty();
     }
 
+    pub(super) fn note_layout(&mut self, layout: &mdc_core::rgb::Layout) {
+        // No ARGB header exists to select on a fixed-only controller.
+        if self.header == 0
+            && layout.strips == 0
+            && layout.fixed_leds > 0
+            && self.synced_config.is_none()
+            && self.pending_sync.is_none()
+        {
+            self.header = FIXED_ONLY;
+        }
+    }
+
     fn set_header(&mut self, header: u8) {
-        self.header = header.min(3);
+        self.header = header.min(ALL_BOARD_ZONES);
         self.mark_dirty();
     }
     pub fn update_device_selection(
@@ -614,7 +626,7 @@ impl Lights {
             _ => None,
         };
         if let Some(Ok(hid)) = inventory {
-            self.connected[0] = hid.iter().any(|h| h.vid_pid == "0B05:19AF");
+            self.connected[0] = hid.iter().any(|h| h.is_aura_board());
             self.connected[1] = hid.iter().any(|h| h.vid_pid == "046A:01BC");
             self.visible[1] = self.connected[1];
             self.logitech.connected = logi_inv_present.unwrap_or(false);
@@ -898,6 +910,10 @@ impl Desktop {
         self.lights.edit(self.page)
     }
     pub fn set_color(&mut self, color: u32) {
+        if self.page == Page::Devices {
+            self.devices.brush = color;
+            return;
+        }
         self.lights.set_color(self.page, color);
     }
     pub fn mini_logitech_keyboard(&self, w: f32, t: f32) -> Div {
@@ -991,7 +1007,7 @@ impl Desktop {
             art.child(icon("ram", w * 0.7, MUTED))
         }
     }
-    fn tabs(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn tabs(&self, cx: &mut Context<Self>) -> Div {
         col().gap(px(20.)).child(page_title("灯效同步")).child(
             row()
                 .child(tab("同步设备", self.page == Page::Sync, cx, |s| {
@@ -999,6 +1015,9 @@ impl Desktop {
                 }))
                 .child(tab("同步灯效", self.page == Page::Effects, cx, |s| {
                     s.page = Page::Effects
+                }))
+                .child(tab("扩展设备", self.page == Page::Devices, cx, |s| {
+                    s.page = Page::Devices
                 }))
                 .when(self.lights.visible[1], |d| {
                     d.child(tab("CHERRY 键盘", false, cx, |s| s.page = Page::Keyboard))
@@ -1014,6 +1033,11 @@ impl Desktop {
         let count = match device {
             1 if e.keyboard_mode().is_none() => return strip.bg(rgb(LINE)),
             2 if !e.supports_memory() => return strip.bg(rgb(LINE)),
+            0 if self.lights.header == FIXED_ONLY => self
+                .data
+                .board_layout
+                .as_ref()
+                .map_or(1, |l| l.fixed_leds as usize),
             0 if e.mode == GRADIENT => self.lights.leds as usize,
             2 if matches!(e.mode, 4 | GRADIENT) => self
                 .data
@@ -1051,7 +1075,7 @@ impl Desktop {
             if self.data.lighting_busy() {
                 "服务占用"
             } else {
-                self.data.hid("0B05:19AF")
+                self.data.aura_hid()
             },
             self.data.hid("046A:01BC"),
             if self.data.lighting_busy() {
@@ -1194,8 +1218,8 @@ impl Desktop {
             .child(
                 row()
                     .justify_between()
-                    .child(heading("选择同步设备"))
-                    .child(label(format!("已选 {count} / {total}"), 14., MUTED)),
+                    .child(heading("选择原生同步设备"))
+                    .child(label(format!("原生已选 {count} / {total} · 扩展已选 {}",self.devices.count()), 14., MUTED)),
             )
             .child(
                 row()
@@ -1210,6 +1234,11 @@ impl Desktop {
                     .child(link("设置同步灯效", cx, |s| s.page = Page::Effects)),
             )
             .child(cards)
+            .child(
+                row().justify_between().bg(rgb(PANEL)).p(px(16.))
+                    .child(label("更多键盘、鼠标、显卡和灯带 · Windows 动态光效与 OpenRGB",14.,MUTED))
+                    .child(link("检测扩展设备",cx,|s|s.page=Page::Devices))
+            )
             .when(self.data.lighting_busy(), |d| {
                 d.child(div().text_color(rgb(0xffc48a)).text_size(px(14.)).child(
                     "LightingService 正在运行。请先暂停该服务再控制主板 ARGB 和内存，键盘可独立应用。",
@@ -1318,6 +1347,7 @@ impl Desktop {
             let mode = if i == GRADIENT
                 && (self.page == Page::Keyboard
                     || (self.page != Page::Logitech
+                        && self.devices.count() == 0
                         && self.lights.sync == [false, true, false]
                         && !self.lights.logitech.sync)
                     || e.mode == CROSSFADE)
@@ -1500,12 +1530,21 @@ impl Desktop {
                 cx,
             ));
         }
-        let running = self.data.lighting_running;
+        let running = self.data.lighting_running || self.devices.running();
         if !matches!(self.page, Page::Keyboard | Page::Logitech) {
             let targets = self.lights.sync_targets();
+            let extra = self.devices.count();
+            let scanning = self.devices.scanning() && extra > 0;
+            let needs_service = !self.data.service_running() && (targets.any() || extra == 0);
+            let mut invalid_zone = false;
             if targets.strips {
                 let mut headers = row().gap(px(6.));
-                for (i, name) in ["全部", "1", "2", "3"].into_iter().enumerate() {
+                let layout = self.data.board_layout.as_ref();
+                let strips = layout.map_or(3, |l| l.strips.min(4));
+                for (i, name) in ["全部", "1", "2", "3", "4"].into_iter().enumerate() {
+                    if i > strips as usize || strips == 0 {
+                        continue;
+                    }
                     headers = headers.child(
                         btn(name, cx, move |s| s.lights.set_header(i as u8))
                             .when(self.lights.header == i as u8, |d| {
@@ -1513,16 +1552,53 @@ impl Desktop {
                             }),
                     );
                 }
-                panel = panel
-                    .child(label("ARGB 接针", 13., MUTED))
-                    .child(headers)
-                    .child(slider(
+                if strips > 0 {
+                    panel = panel.child(label("ARGB 接针", 13., MUTED)).child(headers);
+                }
+                if let Some(layout) = layout
+                    && layout.fixed_leds > 0
+                {
+                    let mut fixed = row().gap(px(6.));
+                    for (i, name) in [(FIXED_ONLY, "仅板载"), (ALL_BOARD_ZONES, "板载 + ARGB")]
+                    {
+                        if i == ALL_BOARD_ZONES && strips == 0 {
+                            continue;
+                        }
+                        fixed = fixed.child(
+                            btn(name, cx, move |s| s.lights.set_header(i))
+                                .when(targets.header == i, |d| {
+                                    d.border_color(rgb(RED)).text_color(rgb(RED_LIGHT))
+                                }),
+                        );
+                    }
+                    panel = panel
+                        .child(label(
+                            format!(
+                                "板载灯区 · {} 颗（含 {} 路 RGB）",
+                                layout.fixed_leds, layout.rgb_headers
+                            ),
+                            13.,
+                            MUTED,
+                        ))
+                        .child(fixed);
+                }
+                if layout.is_some()
+                    && ((targets.header <= 4 && (targets.header > strips || strips == 0))
+                        || (targets.header == FIXED_ONLY
+                            && layout.is_some_and(|l| l.fixed_leds == 0)))
+                {
+                    invalid_zone = true;
+                    panel = panel.child(label("所选灯区不存在，请重新选择", 13., RED_LIGHT));
+                }
+                if targets.header != FIXED_ONLY && strips != 0 {
+                    panel = panel.child(slider(
                         "每路灯珠数",
                         Drag::StripLength,
                         ((targets.leds - 1) as f32 * 100. / 119.).round() as u8,
                         targets.leds.to_string(),
                         cx,
                     ));
+                }
             }
             if targets.memory {
                 let hint = if !e.supports_memory() {
@@ -1538,23 +1614,41 @@ impl Desktop {
                 );
             }
             panel = panel
-                .child(btn(
-                    if !self.data.service_running() {
-                        "前往服务设置"
-                    } else if running {
+                .child(btn_enabled(
+                    if running {
                         "停止发送"
+                    } else if scanning {
+                        "正在检测扩展设备"
+                    } else if needs_service {
+                        "前往服务设置"
                     } else {
                         "应用到设备"
                     },
+                    running || (!scanning && !invalid_zone),
                     cx,
                     move |s| {
-                        if !s.data.service_running() {
+                        if s.smoke {
+                            return;
+                        }
+                        if running {
+                            s.devices.stop();
+                            if s.data.lighting_running {
+                                s.data.apply_sync_lighting(targets, e);
+                            }
+                        } else if needs_service {
                             s.page = Page::Settings;
-                        } else if !s.smoke && s.data.apply_sync_lighting(targets, e) {
-                            s.lights.expect_sync(LightingConfig {
-                                targets,
-                                effect: e.normalized(),
-                            });
+                        } else {
+                            if extra > 0 {
+                                s.devices.apply(e);
+                            }
+                            if (targets.any() || extra == 0)
+                                && s.data.apply_sync_lighting(targets, e)
+                            {
+                                s.lights.expect_sync(LightingConfig {
+                                    targets,
+                                    effect: e.normalized(),
+                                });
+                            }
                         }
                     },
                 ))
@@ -1574,7 +1668,9 @@ impl Desktop {
                         .whitespace_normal()
                         .text_size(px(12.))
                         .text_color(rgb(MUTED))
-                        .child(if self.data.lighting_note.is_empty() {
+                        .child(if extra > 0 && !targets.any() {
+                            "扩展设备由桌面控制，可在扩展设备页查看结果。".to_owned()
+                        } else if self.data.lighting_note.is_empty() {
                             if (targets.strips || targets.memory) && self.data.lighting_busy() {
                                 "LightingService 正在运行，主板和内存将跳过。".to_owned()
                             } else if targets.keyboard && e.keyboard_mode().is_none() {
@@ -1643,7 +1739,10 @@ impl Desktop {
                     .child(self.led(3, t)),
             );
         }
-        if !self.lights.sync.contains(&true) && !self.lights.logitech.sync {
+        if self.devices.count() == 0
+            && !self.lights.sync.contains(&true)
+            && !self.lights.logitech.sync
+        {
             previews = previews.child(label("尚未选择同步设备", 14., DIM));
         }
         let left = col()
@@ -1658,6 +1757,9 @@ impl Desktop {
                     .child(link("选择设备", cx, |s| s.page = Page::Sync)),
             )
             .child(previews)
+            .when(self.devices.count() != 0 || self.devices.running(), |d| {
+                d.child(self.extension_preview(t, cx))
+            })
             .when(e.is_gradient(), |d| {
                 d.child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(
                     if e.mode == GRADIENT {
@@ -2402,7 +2504,7 @@ mod tests {
     #[test]
     fn effects_keep_selected_devices_through_apply_and_service_replies() {
         let inventory = Ok(vec![mdc_core::probe::HidInterface {
-            device: "Aura",
+            device: "ASUS Aura",
             vid_pid: "0B05:19AF".into(),
             usage_page: "0xFF72".into(),
             usage: "0x00A1".into(),
@@ -2490,7 +2592,7 @@ mod tests {
             "待服务验证"
         );
         let inventory = Ok(vec![mdc_core::probe::HidInterface {
-            device: "Aura",
+            device: "ASUS Aura",
             vid_pid: "0B05:19AF".into(),
             usage_page: "0xFF72".into(),
             usage: "0x00A1".into(),
@@ -2764,7 +2866,7 @@ mod tests {
 
         let aura_and_logi = Ok(vec![
             mdc_core::probe::HidInterface {
-                device: "Aura",
+                device: "ASUS Aura",
                 vid_pid: "0B05:19AF".into(),
                 usage_page: "0xFF72".into(),
                 usage: "0x00A1".into(),

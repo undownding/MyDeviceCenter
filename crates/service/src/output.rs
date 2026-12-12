@@ -23,17 +23,47 @@ use std::{
 
 const SLOTS: usize = 4;
 
-fn show(board: &mut Board, targets: Targets, pixels: &[u32]) -> io::Result<()> {
-    let n = board.layout().strips;
-    if n == 0 || targets.header > n {
-        return Err(io::Error::other("固件未报告所选 ARGB 接针"));
+fn board_zones(layout: &rgb::Layout, header: u8) -> io::Result<Vec<Zone>> {
+    let mut zones = Vec::new();
+    if matches!(header, lighting::FIXED_ONLY | lighting::ALL_BOARD_ZONES) && layout.fixed_leds > 0 {
+        zones.push(Zone::Fixed);
     }
-    for index in 0..n {
-        if targets.header == 0 || targets.header == index + 1 {
-            board.show(Zone::Strip(index), pixels)?;
+    for i in 0..layout.strips {
+        if matches!(header, 0 | lighting::ALL_BOARD_ZONES) || header == i + 1 {
+            zones.push(Zone::Strip(i));
         }
     }
-    Ok(())
+    if zones.is_empty() {
+        return Err(io::Error::other("固件未报告所选主板灯区"));
+    }
+    Ok(zones)
+}
+
+fn board_output(mut board: Board, targets: Targets, effect: Effect) -> io::Result<Output> {
+    let zones = board_zones(board.layout(), targets.header)?;
+    let mut fixed = vec![0; board.layout().fixed_leds as usize];
+    let name = match targets.header {
+        0 => format!("{} 路 ARGB", board.layout().strips),
+        lighting::FIXED_ONLY => "板载灯区".to_owned(),
+        lighting::ALL_BOARD_ZONES => "主板全部灯区".to_owned(),
+        n => format!("ARGB {n}"),
+    };
+    Ok(Output {
+        name,
+        reconnect: false,
+        in_sync: None,
+        send: Box::new(move |pixels, phase| {
+            for &zone in &zones {
+                if zone == Zone::Fixed {
+                    fill_pixels(&mut fixed, effect, phase);
+                    board.show(zone, &fixed)?;
+                } else {
+                    board.show(zone, pixels)?;
+                }
+            }
+            Ok(())
+        }),
+    })
 }
 
 type SendFrame = Box<dyn FnMut(&[u32], f32) -> io::Result<()>>;
@@ -546,6 +576,7 @@ struct Attempt {
 
 #[derive(Clone, Default)]
 struct SyncPeripheralHandles {
+    board_layout: Arc<Mutex<Option<rgb::Layout>>>,
     reopen_board: Arc<AtomicBool>,
     static_notes: Arc<Mutex<[Option<String>; SLOTS]>>,
     cherry_in_sync: Arc<AtomicBool>,
@@ -734,22 +765,14 @@ fn open_targets(
         }
     }
     if run_strips && active.load(Ordering::Acquire) {
-        match Board::open() {
-            Ok(mut board) => outputs.push((
-                0,
-                Output {
-                    name: if targets.header == 0 {
-                        format!("{} 路 ARGB", board.layout().strips)
-                    } else {
-                        format!("ARGB {}", targets.header)
-                    },
-                    reconnect: false,
-                    in_sync: None,
-                    send: tracked(states, 0, sent, move |pixels, _| {
-                        show(&mut board, targets, pixels)
-                    }),
-                },
-            )),
+        let result = Board::open();
+        *peripherals.board_layout.lock().unwrap() =
+            result.as_ref().ok().map(|b| b.layout().clone());
+        match result.and_then(|b| board_output(b, targets, effect)) {
+            Ok(mut output) => {
+                output.send = tracked(states, 0, sent, output.send);
+                outputs.push((0, output));
+            }
             Err(e) => {
                 states.lock().unwrap()[0] = DeviceStatus::Failed;
                 slot_notes[0] = Some(format!("ARGB 未完成。{e}"));
@@ -1534,6 +1557,7 @@ struct BoardRestore {
 
 #[derive(Default)]
 pub struct Player {
+    board_layout: Arc<Mutex<Option<rgb::Layout>>>,
     board_restore: Option<BoardRestore>,
     config_path: Option<PathBuf>,
     config: Option<LightingConfig>,
@@ -1613,6 +1637,7 @@ impl Player {
             self.logitech_gen.fetch_add(1, Ordering::AcqRel);
         }
         SyncPeripheralHandles {
+            board_layout: self.board_layout.clone(),
             cherry_in_sync: self.cherry_in_sync.clone(),
             cherry_handle_held: self.cherry_handle_held.clone(),
             cherry_hw_lock: self.cherry_hw_lock.clone(),
@@ -1848,6 +1873,7 @@ impl Player {
     fn status(&self, note: String) -> Status {
         let states = *self.devices.lock().unwrap();
         Status {
+            board_layout: self.board_layout.lock().unwrap().clone(),
             running: self.job.is_some() && !self.probing,
             note,
             devices: [states[0], states[1], states[2]],
@@ -2061,6 +2087,7 @@ impl Player {
                 // Discovery shares the playback worker and mutexes; never race a
                 // running animation or send a color merely to populate the UI.
                 if self.job.is_none() {
+                    let board_layout = self.board_layout.clone();
                     let cherry_hw = self.cherry_hw.clone();
                     let cherry_hw_lock = self.cherry_hw_lock.clone();
                     let cherry_busy = self.cherry_busy.clone();
@@ -2073,7 +2100,10 @@ impl Player {
                     let logi_gen = self.logitech_gen.clone();
                     return Ok(self.start_probe(move |i| match i {
                         0 => {
-                            if Board::open().is_ok() {
+                            let layout = Board::open().ok().map(|b| b.layout().clone());
+                            let available = layout.is_some();
+                            *board_layout.lock().unwrap() = layout;
+                            if available {
                                 ProbeOutcome::Ready
                             } else {
                                 ProbeOutcome::Unavailable
@@ -2652,6 +2682,43 @@ mod tests {
     }
 
     #[test]
+    fn native_zone_selection_preserves_old_all_strips_and_handles_fixed_only_boards() {
+        let mut layout = rgb::Layout {
+            firmware: String::new(),
+            fixed_leds: 3,
+            rgb_headers: 1,
+            strips: 4,
+        };
+        assert_eq!(
+            board_zones(&layout, 0).unwrap(),
+            [
+                Zone::Strip(0),
+                Zone::Strip(1),
+                Zone::Strip(2),
+                Zone::Strip(3)
+            ]
+        );
+        assert_eq!(board_zones(&layout, 4).unwrap(), [Zone::Strip(3)]);
+        assert_eq!(
+            board_zones(&layout, lighting::FIXED_ONLY).unwrap(),
+            [Zone::Fixed]
+        );
+        assert_eq!(
+            board_zones(&layout, lighting::ALL_BOARD_ZONES)
+                .unwrap()
+                .len(),
+            5
+        );
+        layout.strips = 0;
+        assert!(board_zones(&layout, 1).is_err());
+        assert_eq!(
+            board_zones(&layout, lighting::ALL_BOARD_ZONES).unwrap(),
+            [Zone::Fixed]
+        );
+        layout.fixed_leds = 0;
+        assert!(board_zones(&layout, lighting::FIXED_ONLY).is_err());
+    }
+    #[test]
     fn static_gradient_sends_one_complete_ramp_per_strip() {
         let effect = gradient(GRADIENT);
         assert!(!effect.animated());
@@ -2940,7 +3007,7 @@ mod tests {
                 ..targets
             },
             Targets {
-                header: 4,
+                header: lighting::ALL_BOARD_ZONES + 1,
                 ..targets
             },
             Targets {

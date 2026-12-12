@@ -134,6 +134,7 @@ pub struct Telemetry {
     pub cherry_note: String,
     pub cherry_config_save_failed: bool,
     pub cherry_hw: Option<mdc_core::rgb::KeyboardSettings>,
+    pub board_layout: Option<mdc_core::rgb::Layout>,
     pub logitech_device: DeviceStatus,
     pub logitech_running: bool,
     pub logitech_note: String,
@@ -309,7 +310,7 @@ impl Telemetry {
         cx.spawn(async move |this, cx| {
             let mut count = 0;
             while let Ok(event) = rx.recv().await {
-                if this
+                if !this
                     .update(cx, |ui, cx| {
                         let d = &mut ui.data;
                         match event {
@@ -317,6 +318,12 @@ impl Telemetry {
                                 d.sample = Some(s);
                                 d.time = clock();
                                 count += 1;
+                                if smoke && count == 1 {
+                                    ui.devices.open_smoke_editor();
+                                    ui.page = Page::Devices;
+                                } else if smoke && count >= 2 && ui.last_page == Page::Devices {
+                                    ui.page = Page::Firmware;
+                                }
                             }
                             Event::Probe(p) => {
                                 d.probe = Some(p);
@@ -394,6 +401,7 @@ impl Telemetry {
                                     d.cherry_note.clear();
                                     d.cherry_config_save_failed = false;
                                     d.cherry_hw = None;
+                                    d.board_layout = None;
                                     d.logitech_device = Default::default();
                                     d.logitech_running = false;
                                     d.logitech_note.clear();
@@ -452,6 +460,7 @@ impl Telemetry {
                                     d.cherry_note = status.cherry_note;
                                     d.cherry_config_save_failed = status.cherry_config_save_failed;
                                     d.cherry_hw = status.cherry_hw;
+                                    d.board_layout = status.board_layout;
                                     d.logitech_device = status.logitech_device;
                                     d.logitech_running = status.logitech_running;
                                     d.logitech_note = status.logitech_note;
@@ -459,6 +468,9 @@ impl Telemetry {
                                         status.logitech_config_save_failed;
                                     d.logitech_hw = status.logitech_hw;
                                     ui.lights.sync_from_service(status.config);
+                                    if let Some(layout) = &d.board_layout {
+                                        ui.lights.note_layout(layout);
+                                    }
                                     ui.lights.sync_cherry_from_service(
                                         status.cherry_config,
                                         status.cherry_hw,
@@ -475,6 +487,7 @@ impl Telemetry {
                                 Err(e) => {
                                     d.lighting_devices = Default::default();
                                     d.cherry_hw = None;
+                                    d.board_layout = None;
                                     d.logitech_device = Default::default();
                                     d.logitech_hw = None;
                                     d.lighting_note = format!("灯光服务通信失败。{e}");
@@ -492,14 +505,21 @@ impl Telemetry {
                                 std::process::exit(1)
                             }
                         }
-                        if smoke && count >= 2 && d.probe.is_some() {
+                        if smoke
+                            && count >= 3
+                            && d.probe.is_some()
+                            && ui.last_page == Page::Firmware
+                        {
                             assert!(d.metrics().iter().all(|group| !group.is_empty()));
+                            assert_eq!(ui.devices.count(), 1);
                             println!("Native desktop smoke test passed");
                             cx.quit();
+                            return false;
                         }
-                        cx.notify()
+                        cx.notify();
+                        true
                     })
-                    .is_err()
+                    .is_ok_and(|keep_running| keep_running)
                 {
                     break;
                 }
@@ -522,6 +542,7 @@ impl Telemetry {
             cherry_note: String::new(),
             cherry_config_save_failed: false,
             cherry_hw: None,
+            board_layout: None,
             logitech_device: Default::default(),
             logitech_running: false,
             logitech_note: String::new(),
@@ -861,6 +882,14 @@ impl Telemetry {
             .and_then(|p| p.profile.as_deref())
             .unwrap_or("—")
     }
+    pub fn aura_hid(&self) -> &'static str {
+        match self.probe.as_ref().map(|p| &p.hid_interfaces) {
+            None => "正在检测",
+            Some(Err(_)) => "检测失败",
+            Some(Ok(v)) if v.iter().any(|d| d.is_aura_board()) => "已连接",
+            _ => "未检测到",
+        }
+    }
     pub fn hid(&self, id: &str) -> &'static str {
         match self.probe.as_ref().map(|p| &p.hid_interfaces) {
             None => "正在检测",
@@ -900,6 +929,9 @@ impl Telemetry {
             let Some(p) = board::fan_profile(&s.motherboard) else {
                 return Some("主板型号未适配");
             };
+            if p.monitor_only() {
+                return Some("当前驱动无法可靠恢复原风扇配置");
+            }
             if !s.channels.iter().any(|c| p.fan_index(c).is_some()) {
                 return Some("未检测到匹配的风扇传感器");
             }
@@ -1061,7 +1093,7 @@ impl Desktop {
                 }),
             ),
             ("ASUS 风扇策略", Some(d.profile().into())),
-            ("Aura HID", Some(d.hid("0B05:19AF").into())),
+            ("Aura HID", Some(d.aura_hid().into())),
             ("CHERRY HID", Some(d.hid("046A:01BC").into())),
             ("PRO X RAPID HID", Some(d.hid("046D:C35B").into())),
             ("Logitech G HUB", Some(d.ghub_status().into())),

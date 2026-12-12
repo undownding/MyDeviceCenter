@@ -75,13 +75,20 @@ pub fn tap(
     cx: &mut Context<Desktop>,
     act: impl Fn(&mut Desktop) + 'static,
 ) -> Stateful<Div> {
+    tap_with_context(id, cx, move |s, _| act(s))
+}
+fn tap_with_context(
+    id: impl Into<ElementId>,
+    cx: &mut Context<Desktop>,
+    act: impl Fn(&mut Desktop, &mut Context<Desktop>) + 'static,
+) -> Stateful<Div> {
     row()
         .id(id)
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0x2b2b30)))
         .active(|s| s.opacity(0.74))
         .on_click(cx.listener(move |s, _, _, cx| {
-            act(s);
+            act(s, cx);
             cx.notify()
         }))
 }
@@ -98,8 +105,16 @@ pub fn btn_enabled(
     cx: &mut Context<Desktop>,
     act: impl Fn(&mut Desktop) + 'static,
 ) -> Stateful<Div> {
+    btn_with_context(name, enabled, cx, move |s, _| act(s))
+}
+pub fn btn_with_context(
+    name: &'static str,
+    enabled: bool,
+    cx: &mut Context<Desktop>,
+    act: impl Fn(&mut Desktop, &mut Context<Desktop>) + 'static,
+) -> Stateful<Div> {
     let button = if enabled {
-        tap(name, cx, act)
+        tap_with_context(name, cx, act)
     } else {
         // 禁用时保留按钮布局，不注册点击和悬停交互。
         row().id(name).opacity(0.45)

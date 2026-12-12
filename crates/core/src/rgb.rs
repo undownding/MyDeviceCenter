@@ -25,6 +25,17 @@ enum Device {
     Cherry,
 }
 
+// OpenRGB's Aura mainboard family only. Addressable-only controllers, ROG
+// Terminal and coolers have different layouts. 19AF is a composite device.
+pub fn aura_mainboard(vid: u16, pid: u16, page: u16, usage: u16) -> bool {
+    vid == 0x0b05
+        && match pid {
+            0x19af => (page, usage) == (0xff72, 0x00a1),
+            0x18f3 | 0x1939 | 0x1aa6 | 0x1bed => page >= 0xff00,
+            _ => false,
+        }
+}
+
 impl Device {
     fn matches_report(self, desc: &[u8]) -> bool {
         // Windows reconstructs a short vendor descriptor for these collections.
@@ -70,16 +81,15 @@ impl Device {
     }
 
     fn open(self) -> io::Result<HidDevice> {
-        let target = match self {
-            Self::Board => (0x0b05, 0x19af, 0xff72, 0x00a1),
-            Self::Cherry => (0x046a, 0x01bc, 0xff1c, 0x0092),
-        };
         let api = HidApi::new().map_err(io::Error::other)?;
         let mut found = None;
-        for info in api
-            .device_list()
-            .filter(|d| (d.vendor_id(), d.product_id(), d.usage_page(), d.usage()) == target)
-        {
+        for info in api.device_list().filter(|d| match self {
+            Self::Board => aura_mainboard(d.vendor_id(), d.product_id(), d.usage_page(), d.usage()),
+            Self::Cherry => {
+                (d.vendor_id(), d.product_id(), d.usage_page(), d.usage())
+                    == (0x046a, 0x01bc, 0xff1c, 0x0092)
+            }
+        }) {
             let dev = info.open_device(&api).map_err(io::Error::other)?;
             let mut desc = [0; 4096];
             let n = dev
@@ -323,7 +333,7 @@ pub enum Zone {
     Strip(u8),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Layout {
     pub firmware: String,
     pub fixed_leds: u8,
@@ -530,6 +540,18 @@ fn write_board(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn aura_mainboard_filter_excludes_non_board_and_input_collections() {
+        for pid in [0x18f3, 0x1939, 0x19af, 0x1aa6, 0x1bed] {
+            assert!(aura_mainboard(0x0b05, pid, 0xff72, 0xa1));
+            assert!(!aura_mainboard(0x0b05, pid, 1, 6));
+            assert!(!aura_mainboard(1, pid, 0xff72, 0xa1));
+        }
+        assert!(!aura_mainboard(0x0b05, 0x19af, 0xff72, 1));
+        for pid in [0x1867, 0x18a5, 0x1b29, 0xffff] {
+            assert!(!aura_mainboard(0x0b05, pid, 0xff72, 0xa1));
+        }
+    }
     fn ar32_0304() -> Layout {
         let mut fw = request(2);
         fw[2..17].copy_from_slice(b"AULA3-AR32-0304");

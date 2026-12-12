@@ -64,6 +64,11 @@ pub use config::{
 use profiles::PROFILES;
 pub use profiles::{FanHeaders, FanProfile, fan_headers, fan_profile};
 
+/// Compiled candidates for diagnostics. Live control still requires a matching sample.
+pub fn fan_profiles() -> &'static [FanProfile] {
+    PROFILES
+}
+
 impl Sensors {
     pub fn fan(&self, index: usize) -> Option<&Channel> {
         let profile = fan_profile(&self.motherboard)?;
@@ -87,7 +92,7 @@ impl Sensors {
 
     pub fn can_control(&self, i: u8) -> bool {
         self.elevated
-            && self.controls.contains(&i)
+            && self.controls.iter().filter(|&&slot| slot == i).count() == 1
             && fan_profile(&self.motherboard).is_some_and(|p| p.allows(i))
             && self.cpu_package_c.is_some_and(|t| t > 0. && t < 120.)
             && self
@@ -156,8 +161,13 @@ impl Sensors {
                 name.clone_into(&mut channel.name);
             }
         }
+        let mut seen = [0usize; 256];
+        for &i in &self.controls {
+            seen[i as usize] += 1;
+        }
         self.controls.retain(|&i| {
-            profile.allows(i)
+            seen[i as usize] == 1
+                && profile.allows(i)
                 && self
                     .channels
                     .iter()
@@ -457,6 +467,29 @@ mod tests {
         if (((Read-Sample).controls -join ',') -ne '0,1,3,4,5') { throw 'Unexpected B660M controls' }
         $board.Name = 'ASUS TX GAMING B860M WIFI'
         if ((Read-Sample).controls.Count -or $controls.Count) { throw 'Cross-board chip leak' }
+        $cpu = [pscustomobject]@{ HardwareType='Cpu'; Sensors=@(
+            [pscustomobject]@{SensorType='Temperature'; Name='Core (Tctl/Tdie)'; Value=52.0},
+            [pscustomobject]@{SensorType='Temperature'; Name='CCD1 (Tdie)'; Value=90.0}
+        ) }
+        $cpu | Add-Member ScriptMethod Update {}
+        $computer.Hardware = @($cpu,$board)
+        $board.Name = 'Gigabyte B650 AORUS ELITE AX'
+        $chip.Name = 'ITE IT8689E'
+        $chip.Sensors = @(
+            [pscustomobject]@{SensorType='Control'; Name='CPU Fan'; Control=1; Identifier='/lpc/it8689e/0/control/0'},
+            [pscustomobject]@{SensorType='Control'; Name='Fan #2'; Control=1; Identifier='/lpc/it8689e/0/control/1'},
+            [pscustomobject]@{SensorType='Control'; Name='System Fan #2'; Control=1; Identifier='/lpc/it8689e/1/control/2'},
+            [pscustomobject]@{SensorType='Control'; Name='System Fan #4 / Pump'; Control=1; Identifier='/lpc/it8689e/0/control/4'}
+        )
+        $sample = Read-Sample
+        if ($sample.cpu_package_c -ne 52 -or ($sample.controls -join ',') -ne '0') { throw 'Wrong AMD profile' }
+        $chip.Sensors += $chip.Sensors[0]
+        if ((Read-Sample).controls.Count -or $null -ne $controls[0]) { throw 'Duplicate control accepted' }
+        $cpu.Sensors[0].Name = 'Core (Tctl)'
+        $cpu.Sensors[1].Name = 'Core (Tdie)'
+        if ((Read-Sample).cpu_package_c -ne 90) { throw 'Offset temperature' }
+        $cpu.Sensors[1].Value = 30.0
+        if ((Read-Sample).cpu_package_c -ne 52) { throw 'Missed higher Tctl' }
         "#;
         let out = collector_command(&format!(
             "$ErrorActionPreference='Stop'\n{functions}\n{mock}"
@@ -537,6 +570,36 @@ mod tests {
             lines[3].contains("def:0") && lines[3].contains("def:2") && lines[3].contains("def:6")
         );
         assert!(lines[3].ends_with("def:1"));
+    }
+
+    #[test]
+    fn named_profiles_gate_presets_on_feedback_model_and_lhm_label() {
+        let board = "Gigabyte B650 AORUS ELITE AX";
+        let mut sample = parse_sensors(serde_json::json!({
+            "motherboard": board,"elevated":true,"cpu_package_c":85,"controls":[0,1,2,3,4,5],
+            "channels":[
+                {"chip":"ITE IT8689E","id":"/lpc/it8689e/0/fan/0","name":"CPU Fan","unit":"RPM","value":950},
+                {"chip":"ITE IT8689E","id":"/lpc/it8689e/0/fan/1","name":"Fan #2","unit":"RPM","value":1000},
+                {"chip":"ITE IT8689E","id":"/lpc/it8689e/0/fan/2","name":"System Fan #2","unit":"RPM","value":0},
+                {"chip":"ITE IT8689E","id":"/lpc/it8689e/1/fan/3","name":"System Fan #3","unit":"RPM","value":570},
+                {"chip":"ITE IT8689E","id":"/lpc/it8689e/0/fan/4","name":"System Fan #4 / Pump","unit":"RPM","value":2400},
+                {"chip":"ITE IT8689E","id":"/lpc/it8689e/0/temperature/0","name":"System","unit":"C","value":38}
+            ]
+        }).to_string().as_bytes()).unwrap();
+        assert_eq!(sample.controls, [0, 2]);
+        assert_eq!(sample.motherboard_temp_c(), Some(38.));
+        let mut config = FanConfig {
+            all_active: true,
+            ..Default::default()
+        };
+        assert_eq!(config.evaluate(&sample, None), FanCommand::Automatic);
+        config.motherboard = Some(board.into());
+        assert_eq!(config.evaluate(&sample, None), FanCommand::duty(0, 100));
+        sample.motherboard = "Gigabyte B650 AORUS ELITE AX V2".into();
+        assert_eq!(config.evaluate(&sample, None), FanCommand::Automatic);
+        sample.motherboard = board.into();
+        sample.channels[0].name = "CPU Optional Fan".into();
+        assert_eq!(config.evaluate(&sample, None), FanCommand::Automatic);
     }
 
     #[test]

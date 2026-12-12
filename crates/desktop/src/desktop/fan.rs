@@ -64,10 +64,15 @@ impl FanLayout {
 // Both views keep the original order of other devices (including multiple GPUs).
 pub(super) fn display_order(name: &str) -> (u8, u32) {
     match name {
-        "CPU Fan" => (0, 0),
-        "CPU Optional Fan" | "CPU OPT Fan" => (1, 0),
+        "CPU Fan" | "CPU" | "CPU Fan #1" => (0, 0),
+        "CPU Optional Fan" | "CPU OPT Fan" | "CPU_OPT" | "CPU Fan Optional" | "CPU Fan #2" => {
+            (1, 0)
+        }
         "AIO Pump" => (2, 0),
-        _ => match name.strip_prefix("Chassis Fan ") {
+        _ => match name
+            .strip_prefix("Chassis Fan ")
+            .or_else(|| name.strip_prefix("System Fan "))
+        {
             Some(n) => (4, n.trim_start_matches('#').parse().unwrap_or(u32::MAX)),
             None => (3, 0),
         },
@@ -217,6 +222,13 @@ impl Fans {
         }
     }
     pub fn take_reply(&mut self, d: &Telemetry) -> BoardReply {
+        if let Some(s) = d.sensors() {
+            if self.dirty {
+                self.config.motherboard = Some(s.motherboard.clone());
+            } else if self.config.is_active() && !self.config.matches_board(&s.motherboard) {
+                self.config = FanConfig::default();
+            }
+        }
         self.config.sync_headers(d.fan_headers());
         if self.dirty && self.dragging.is_none() && self.drag_snapshot.is_none() {
             self.dirty = false;
@@ -616,6 +628,10 @@ impl Desktop {
             );
         for (i, name) in rows {
             let active = f.selected == i;
+            let read_only = self
+                .data
+                .sensors()
+                .is_some_and(|s| !s.controls.contains(&(i as u8)));
             channels = channels.child(
                 tap(("fan", i), cx, move |s| {
                     s.fan.selected = i;
@@ -630,7 +646,11 @@ impl Desktop {
                 .child(icon("fan", 16., if active { RED } else { DIM }))
                 .child(
                     label(
-                        name,
+                        if read_only {
+                            format!("{name} · 只读")
+                        } else {
+                            name
+                        },
                         if compact { 13. } else { 14. },
                         if active { TEXT } else { MUTED },
                     )
