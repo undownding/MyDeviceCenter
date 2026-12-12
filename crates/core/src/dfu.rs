@@ -12,6 +12,7 @@ use std::{
     io::{self, Read},
     path::Path,
 };
+pub use usb::keyboard_connected;
 
 const BASE: u32 = 0x0800_0000;
 const PAGE: usize = 2048;

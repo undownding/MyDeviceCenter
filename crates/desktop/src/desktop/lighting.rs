@@ -126,42 +126,6 @@ pub const SWATCH: [u32; 8] = [
 ];
 const DEVICES: [&str; 3] = ["主板灯光", "CHERRY 键盘", "内存 RGB"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Peripheral {
-    Cherry,
-    Logitech,
-}
-
-fn last_peripheral_file() -> Option<std::path::PathBuf> {
-    Some(
-        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("MyDeviceCenter/last-peripheral.json"),
-    )
-}
-
-fn load_last_peripheral() -> Option<Peripheral> {
-    let text = std::fs::read_to_string(last_peripheral_file()?).ok()?;
-    match text.trim().trim_matches('"') {
-        "cherry" => Some(Peripheral::Cherry),
-        "logitech" => Some(Peripheral::Logitech),
-        _ => None,
-    }
-}
-
-pub fn save_last_peripheral(peripheral: Peripheral) {
-    let Some(path) = last_peripheral_file() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let label = match peripheral {
-        Peripheral::Cherry => "\"cherry\"",
-        Peripheral::Logitech => "\"logitech\"",
-    };
-    let _ = std::fs::write(path, label);
-}
-
 type Paint = [Option<u32>; TKL_KEYS];
 type LogitechPaint = [Option<u32>; PRO_X_RAPID_KEYS];
 
@@ -296,9 +260,6 @@ pub struct Lights {
     pending_sync: Option<LightingConfig>,
     dirty: bool,
     logitech: LogitechLights,
-    last_peripheral: Option<Peripheral>,
-    prev_cherry_live: bool,
-    prev_logitech_live: bool,
 }
 impl Default for Lights {
     fn default() -> Self {
@@ -322,9 +283,6 @@ impl Default for Lights {
             pending_sync: None,
             dirty: false,
             logitech: LogitechLights::default(),
-            last_peripheral: None,
-            prev_cherry_live: false,
-            prev_logitech_live: false,
         }
     }
 }
@@ -348,66 +306,7 @@ impl Lights {
         if let Some(cfg) = service_config_path().as_deref().and_then(load_config) {
             lights.apply_config(cfg);
         }
-        lights.last_peripheral = load_last_peripheral().or_else(|| {
-            if lights.logitech.saved_config.is_some()
-                || lights.synced_config.is_some_and(|c| c.targets.logitech)
-            {
-                Some(Peripheral::Logitech)
-            } else if lights.cherry_saved_config.is_some()
-                || lights.synced_config.is_some_and(|c| c.targets.keyboard)
-            {
-                Some(Peripheral::Cherry)
-            } else {
-                None
-            }
-        });
         lights
-    }
-
-    pub fn note_connected_peripherals(
-        &mut self,
-        cherry_ok: bool,
-        logitech_ok: bool,
-    ) -> Option<Peripheral> {
-        let cherry_arrived = cherry_ok && !self.prev_cherry_live;
-        let logitech_arrived = logitech_ok && !self.prev_logitech_live;
-        self.prev_cherry_live = cherry_ok;
-        self.prev_logitech_live = logitech_ok;
-        let next = if logitech_arrived && !cherry_arrived {
-            Some(Peripheral::Logitech)
-        } else if cherry_arrived && !logitech_arrived {
-            Some(Peripheral::Cherry)
-        } else if logitech_ok && !cherry_ok {
-            Some(Peripheral::Logitech)
-        } else if cherry_ok && !logitech_ok {
-            Some(Peripheral::Cherry)
-        } else if cherry_arrived && logitech_arrived {
-            self.last_peripheral.or(Some(Peripheral::Logitech))
-        } else {
-            None
-        };
-        if let Some(p) = next
-            && self.last_peripheral != Some(p)
-        {
-            self.last_peripheral = Some(p);
-            return Some(p);
-        }
-        None
-    }
-
-    /// Which peripherals should appear in the Sidebar and Home "外设" section:
-    /// show currently connected peripherals; when none are connected, keep showing the
-    /// most recently connected supported peripheral, falling back to CHERRY as an example
-    /// only if no supported peripheral has ever been connected.
-    pub fn display_peripherals(&self, cherry_live: bool, logitech_live: bool) -> (bool, bool) {
-        if cherry_live || logitech_live {
-            (cherry_live, logitech_live)
-        } else {
-            match self.last_peripheral {
-                Some(Peripheral::Logitech) => (false, true),
-                Some(Peripheral::Cherry) | None => (true, false),
-            }
-        }
     }
 
     fn apply_cherry_saved_config(&mut self, cfg: CherryConfig) {
@@ -3089,37 +2988,6 @@ mod tests {
         );
         assert!(!lights2.visible[1]);
         assert!(!lights2.sync[1]);
-    }
-
-    #[test]
-    fn peripheral_display_remembers_last_connected_and_falls_back_to_cherry() {
-        let mut lights = Lights::default();
-        // No peripheral has ever connected -> fall back to CHERRY example.
-        assert_eq!(lights.display_peripherals(false, false), (true, false));
-
-        // Logitech connects -> shown and recorded as most recent.
-        assert_eq!(
-            lights.note_connected_peripherals(false, true),
-            Some(Peripheral::Logitech)
-        );
-        assert_eq!(lights.display_peripherals(false, true), (false, true));
-
-        // Unplug Logitech (e.g. while switching to Sync page) -> stays on PRO X RAPID,
-        // never jumps back to CHERRY.
-        assert_eq!(lights.note_connected_peripherals(false, false), None);
-        assert_eq!(lights.display_peripherals(false, false), (false, true));
-
-        // Replug Logitech, then plug in CHERRY -> both shown and CHERRY becomes most recent.
-        assert_eq!(lights.note_connected_peripherals(false, true), None);
-        assert_eq!(
-            lights.note_connected_peripherals(true, true),
-            Some(Peripheral::Cherry)
-        );
-        assert_eq!(lights.display_peripherals(true, true), (true, true));
-
-        // Both unplugged -> stays on most recently connected CHERRY.
-        assert_eq!(lights.note_connected_peripherals(false, false), None);
-        assert_eq!(lights.display_peripherals(false, false), (true, false));
     }
 
     #[test]

@@ -25,8 +25,8 @@
 | 其他 ASUS、ASRock、Gigabyte、MSI、Biostar 主板 | 按 LibreHardwareMonitor 0.9.6 增加 104 个调速候选产品名，含板型别名。匹配板名、芯片、路径及具名接口后才开放对应通道。另有 18 个 MSI 产品名仅监控。见[风扇适配范围](docs/hardware-controls.md#扩展风扇适配)。 |
 | ASUS Aura USB 主板灯控 | 支持五个 USB 产品 ID，按固件报告选择板载灯区和最多四路 ARGB。新增型号待真机验证。 |
 | Windows 动态光效或 OpenRGB 设备 | 在 **灯效同步 → 扩展设备** 检测键盘、鼠标、耳机、显卡、灯带等。可同步灯效，也可按设备提供的灯珠或按键配色。无需 MyDeviceCenter 硬件服务。 |
-| RP2040 和 nice!nano 客制化键盘 | 在 **外设 → 键盘固件** 选择已编译的 `.uf2`，检查后通过 USB 引导盘写入。适用于符合条件的 QMK、Vial、ZMK 固件。见[支持范围与刷写步骤](docs/hardware-controls.md#客制化键盘固件)。 |
-| Keychron、NuPhy、Glorious、Drop 部分有线模式键盘 | 在 **外设 → 键盘固件** 选择主控 `.bin`，先识别正常工作的键盘，再从同一 USB 端口进入 STM32 DFU 写入并回读。需要 WinUSB。见[具体型号和限制](docs/hardware-controls.md#品牌键盘固件)。 |
+| RP2040 和 nice!nano 客制化键盘 | 先让键盘进入 USB 引导模式。检测到支持的引导盘后，在 **外设 → 键盘固件** 选择已编译的 `.uf2`。适用于符合条件的 QMK、Vial、ZMK 固件。见[支持范围与刷写步骤](docs/hardware-controls.md#客制化键盘固件)。 |
+| Keychron、NuPhy、Glorious、Drop 部分有线模式键盘 | 先以正常有线模式连接键盘。检测到支持的型号后，在 **外设 → 键盘固件** 选择主控 `.bin` 并识别键盘，再从同一 USB 端口进入 STM32 DFU 写入并回读。需要 WinUSB。见[具体型号和限制](docs/hardware-controls.md#品牌键盘固件)。 |
 | CHERRY MX 1.1 TKL（ANSI 87 键） | 支持整盘灯效、逐键配色（独立通道不打断主板/内存同步）、同步呼吸和往返变色（拔插自动重连），以及打开页面自动同步硬件状态与拔插跟踪。沿灯珠渐变和闪烁会跳过键盘。 |
 | Logitech PRO X TKL RAPID（92 发光键） | 通过 HID++ 4.2 纯 RAM 软控（不改写板载配置或磁轴设置），支持全部同步灯效（含闪烁、彩虹和横向双色渐变）、87 主键 + 顶部 5 个发光圆键的逐键配色、独立于主板/内存的持久化保存、拔插重连自动恢复、打开页面自动同步硬件亮度与控制状态及一键恢复板载灯效。 |
 | 两条 XPG DDR5 `AX5U6400C3232G-DBROG` | 仅适配已验证的控制器和固件，需 x64 版 PawnIO 2.2.0。服务只读验证成功后默认勾选，实机已验证两条内存的恒亮效果。 |

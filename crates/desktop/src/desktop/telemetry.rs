@@ -1,3 +1,5 @@
+mod hotplug;
+
 use super::*;
 use crate::service::Setup;
 use async_channel::Sender;
@@ -5,7 +7,7 @@ use mdc_service::{
     BoardFrame, BoardReply, State,
     lighting::{CherryConfig, Command, DeviceStatus, Effect, LogitechConfig, Status, Targets},
 };
-use std::sync::{Condvar, Mutex, mpsc};
+use std::sync::mpsc;
 use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
 use mdc_core::{Monitor, Snapshot, board, probe};
@@ -58,6 +60,18 @@ fn device_is_live(status: DeviceStatus) -> bool {
     )
 }
 
+fn keyboard_connected(
+    hid: Option<&[probe::HidInterface]>,
+    id: &str,
+    service: Option<DeviceStatus>,
+) -> bool {
+    // A service poll can still describe the device before a plug/unplug.
+    match hid {
+        Some(devices) => devices.iter().any(|h| h.vid_pid == id),
+        None => service.is_some_and(device_is_live),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AutoConnect {
     Ready,
@@ -107,7 +121,14 @@ impl Setup {
 
 enum Event {
     Sample(Box<Snapshot>),
-    Probe(Box<probe::Report>),
+    Probe {
+        report: Box<probe::Report>,
+        firmware_connected: bool,
+    },
+    Usb {
+        hid: Result<Vec<probe::HidInterface>, String>,
+        firmware_connected: bool,
+    },
     Error(String),
     Board(Box<BoardFrame>, mpsc::SyncSender<BoardReply>),
     BoardBusy,
@@ -121,6 +142,7 @@ enum Event {
 pub struct Telemetry {
     pub sample: Option<Box<Snapshot>>,
     pub probe: Option<Box<probe::Report>>,
+    pub firmware_connected: bool,
     pub board: Option<Box<board::Report>>,
     pub config_save_failed: bool,
     pub error: Option<String>,
@@ -147,7 +169,8 @@ pub struct Telemetry {
     actions: mpsc::SyncSender<Action>,
     fast_poll: Arc<AtomicBool>,
     refresh: Arc<RefreshFlags>,
-    probe_wake: Arc<(Mutex<bool>, Condvar)>,
+    probe_wake: mpsc::Sender<ProbeRequest>,
+    _subscriptions: Vec<hotplug::Subscription>,
     active: Arc<AtomicBool>,
     pending: bool,
     waiting_for_board: bool,
@@ -252,13 +275,67 @@ fn clock() -> String {
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
 }
 
+enum ProbeRequest {
+    Full,
+    Usb,
+}
+
+fn probe_loop(requests: mpsc::Receiver<ProbeRequest>, events: Sender<Event>, smoke: bool) {
+    // Serialize both kinds of scans so an older report cannot replace a hotplug result.
+    let mut next_full = Instant::now();
+    let mut retry = None;
+    loop {
+        let deadline = retry.unwrap_or(next_full).min(next_full);
+        let mut full = false;
+        match requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // A periodic scan may fall between arrival and the mount check.
+                retry = retry.filter(|&at| at > deadline);
+            }
+            Ok(first) => {
+                // Coalesce the interfaces of a composite device. A volume notification
+                // can precede drive-letter assignment, so check once more after mounting.
+                thread::sleep(Duration::from_millis(120));
+                for request in std::iter::once(first).chain(requests.try_iter()) {
+                    match request {
+                        ProbeRequest::Full => full = true,
+                        ProbeRequest::Usb => retry = Some(Instant::now() + Duration::from_secs(1)),
+                    }
+                }
+            }
+        }
+        let event = if full || Instant::now() >= next_full {
+            let report = Box::new(probe::run());
+            next_full = Instant::now() + Duration::from_secs(10);
+            Event::Probe {
+                report,
+                firmware_connected: !smoke && firmware::device_connected(),
+            }
+        } else {
+            Event::Usb {
+                hid: probe::hid_interfaces().map_err(|e| e.to_string()),
+                firmware_connected: !smoke && firmware::device_connected(),
+            }
+        };
+        if events.send_blocking(event).is_err() {
+            break;
+        }
+    }
+}
+
 impl Telemetry {
     pub fn start(cx: &mut Context<Desktop>, smoke: bool) -> Self {
         let (tx, rx) = async_channel::bounded(16);
         let (actions, requests) = mpsc::sync_channel(4);
         let fast_poll = Arc::new(AtomicBool::new(false));
         let refresh = Arc::new(RefreshFlags::default());
-        let probe_wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let (probe_wake, probe_requests) = mpsc::channel();
+        let subscriptions = if smoke {
+            Vec::new()
+        } else {
+            hotplug::subscribe(&probe_wake)
+        };
         if !smoke {
             let events = tx.clone();
             let fast = fast_poll.clone();
@@ -266,20 +343,7 @@ impl Telemetry {
             thread::spawn(move || service_loop(requests, events, fast, refresh_flags));
         }
         let probes = tx.clone();
-        let wake = probe_wake.clone();
-        thread::spawn(move || {
-            while probes
-                .send_blocking(Event::Probe(Box::new(probe::run())))
-                .is_ok()
-            {
-                let mut guard = wake.0.lock().unwrap();
-                if !*guard {
-                    let (g, _) = wake.1.wait_timeout(guard, Duration::from_secs(10)).unwrap();
-                    guard = g;
-                }
-                *guard = false;
-            }
-        });
+        thread::spawn(move || probe_loop(probe_requests, probes, smoke));
         let samples = tx.clone();
         thread::spawn(move || {
             let mut monitor = match Monitor::new() {
@@ -325,14 +389,38 @@ impl Telemetry {
                                     ui.page = Page::Firmware;
                                 }
                             }
-                            Event::Probe(p) => {
-                                d.probe = Some(p);
-                                d.sync_peripheral_ui(
+                            Event::Probe {
+                                report,
+                                firmware_connected,
+                            } => {
+                                d.probe = Some(report);
+                                d.firmware_connected = firmware_connected;
+                                d.close_disconnected_overlays(
                                     ui.page,
-                                    &mut ui.lights,
                                     &mut ui.picker,
                                     &mut ui.drag,
-                                    smoke,
+                                );
+                            }
+                            Event::Usb {
+                                hid,
+                                firmware_connected,
+                            } => {
+                                let cherry = d.cherry_connected();
+                                let logitech = d.logitech_connected();
+                                if let Some(report) = &mut d.probe {
+                                    report.hid_interfaces = hid;
+                                }
+                                d.firmware_connected = firmware_connected;
+                                if cherry != d.cherry_connected() {
+                                    d.auto_refresh_cherry();
+                                }
+                                if logitech != d.logitech_connected() {
+                                    d.auto_refresh_logitech();
+                                }
+                                d.close_disconnected_overlays(
+                                    ui.page,
+                                    &mut ui.picker,
+                                    &mut ui.drag,
                                 );
                             }
                             Event::Error(err) => d.error = Some(err),
@@ -449,8 +537,7 @@ impl Telemetry {
                                         || prev_logi_unavail != next_logi_unavail
                                         || prev_logi_live != next_logi_live
                                     {
-                                        *d.probe_wake.0.lock().unwrap() = true;
-                                        d.probe_wake.1.notify_one();
+                                        d.wake_probe();
                                     }
                                     d.lighting_running = status.running;
                                     d.lighting_note = status.note;
@@ -476,12 +563,10 @@ impl Telemetry {
                                         status.cherry_hw,
                                     );
                                     ui.lights.sync_logitech_from_service(status.logitech_config);
-                                    d.sync_peripheral_ui(
+                                    d.close_disconnected_overlays(
                                         ui.page,
-                                        &mut ui.lights,
                                         &mut ui.picker,
                                         &mut ui.drag,
-                                        smoke,
                                     );
                                 }
                                 Err(e) => {
@@ -529,6 +614,7 @@ impl Telemetry {
         Self {
             sample: None,
             probe: None,
+            firmware_connected: false,
             board: None,
             config_save_failed: false,
             error: None,
@@ -556,6 +642,7 @@ impl Telemetry {
             fast_poll,
             refresh,
             probe_wake,
+            _subscriptions: subscriptions,
             active: Default::default(),
             pending: false,
             waiting_for_board: false,
@@ -594,72 +681,24 @@ impl Telemetry {
         self.fast_poll.store(active, Ordering::Release);
     }
 
+    fn hid_inventory(&self) -> Option<&[probe::HidInterface]> {
+        self.probe.as_ref()?.hid_interfaces.as_deref().ok()
+    }
+
     pub fn cherry_connected(&self) -> bool {
-        if self.service_running() {
-            match self.lighting_devices[1] {
-                DeviceStatus::Unavailable => return false,
-                DeviceStatus::Ready
-                | DeviceStatus::Sent
-                | DeviceStatus::Verified
-                | DeviceStatus::Playing
-                | DeviceStatus::Stopped => return true,
-                _ => {}
-            }
-        }
-        self.probe.as_ref().is_some_and(|p| {
-            p.hid_interfaces
-                .as_ref()
-                .is_ok_and(|hid| hid.iter().any(|h| h.vid_pid == "046A:01BC"))
-        })
+        keyboard_connected(
+            self.hid_inventory(),
+            "046A:01BC",
+            self.service_running().then_some(self.lighting_devices[1]),
+        )
     }
 
     pub fn logitech_connected(&self) -> bool {
-        if self.service_running() {
-            match self.logitech_device {
-                DeviceStatus::Unavailable => return false,
-                DeviceStatus::Ready
-                | DeviceStatus::Sent
-                | DeviceStatus::Verified
-                | DeviceStatus::Playing
-                | DeviceStatus::Stopped => return true,
-                _ => {}
-            }
-        }
-        self.probe.as_ref().is_some_and(|p| {
-            p.hid_interfaces
-                .as_ref()
-                .is_ok_and(|hid| hid.iter().any(|h| h.vid_pid == "046D:C35B"))
-        })
-    }
-
-    pub fn cherry_verified_connected(&self) -> bool {
-        if self.service_running() {
-            matches!(
-                self.lighting_devices[1],
-                DeviceStatus::Ready
-                    | DeviceStatus::Sent
-                    | DeviceStatus::Verified
-                    | DeviceStatus::Playing
-                    | DeviceStatus::Stopped
-            )
-        } else {
-            self.cherry_connected()
-        }
-    }
-
-    pub fn logitech_verified_connected(&self) -> bool {
-        if self.service_running() {
-            matches!(
-                self.logitech_device,
-                DeviceStatus::Ready
-                    | DeviceStatus::Sent
-                    | DeviceStatus::Verified
-                    | DeviceStatus::Playing
-                    | DeviceStatus::Stopped
-            )
-        } else {
-            self.logitech_connected()
-        }
+        keyboard_connected(
+            self.hid_inventory(),
+            "046D:C35B",
+            self.service_running().then_some(self.logitech_device),
+        )
     }
 
     /// Apply or stop independent CHERRY MX 1.1 TKL lighting without disturbing synced devices.
@@ -713,35 +752,6 @@ impl Telemetry {
         {
             *picker = None;
             *drag = None;
-        }
-    }
-
-    fn sync_peripheral_ui(
-        &self,
-        page: Page,
-        lights: &mut lighting::Lights,
-        picker: &mut Option<picker::Picker>,
-        drag: &mut Option<(Drag, Bounds<Pixels>)>,
-        smoke: bool,
-    ) {
-        self.close_disconnected_overlays(page, picker, drag);
-        // Do not flip `last_peripheral` mid-probe while either peripheral slot is still Pending/Unknown.
-        let settled = !self.service_running()
-            || (!matches!(
-                self.lighting_devices[1],
-                DeviceStatus::Unknown | DeviceStatus::Pending
-            ) && !matches!(
-                self.logitech_device,
-                DeviceStatus::Unknown | DeviceStatus::Pending
-            ));
-        if settled
-            && let Some(peripheral) = lights.note_connected_peripherals(
-                self.cherry_verified_connected(),
-                self.logitech_verified_connected(),
-            )
-            && !smoke
-        {
-            lighting::save_last_peripheral(peripheral);
         }
     }
 
@@ -813,8 +823,7 @@ impl Telemetry {
     }
 
     pub fn wake_probe(&self) {
-        *self.probe_wake.0.lock().unwrap() = true;
-        self.probe_wake.1.notify_one();
+        let _ = self.probe_wake.send(ProbeRequest::Full);
     }
 
     pub fn open_dynamic_lighting_settings(&self) {
@@ -1256,6 +1265,23 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_changes_take_precedence_over_a_stale_service_poll() {
+        let cherry = [probe::HidInterface {
+            device: "CHERRY MX 1.1 TKL",
+            vid_pid: "046A:01BC".into(),
+            usage_page: "0xFF1C".into(),
+            usage: "0x0092".into(),
+        }];
+        let present = |hid, status| keyboard_connected(hid, "046A:01BC", status);
+        assert!(!present(Some(&[]), Some(DeviceStatus::Ready)));
+        assert!(present(Some(&cherry), Some(DeviceStatus::Unavailable)));
+        assert!(present(Some(&cherry), None));
+        assert!(!present(Some(&[]), None));
+        assert!(present(None, Some(DeviceStatus::Ready)));
+        assert!(!present(None, None));
+    }
 
     #[test]
     fn lighting_discovery_retries_transport_failures_and_active_playback() {
