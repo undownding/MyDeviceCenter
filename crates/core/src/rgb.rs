@@ -5,10 +5,11 @@ use serde::{Deserialize, Serialize};
 mod cherry;
 pub mod logitech;
 pub use cherry::TKL_KEYS;
-use std::{io, ptr::null};
+use std::{io, marker::PhantomData, ptr::null};
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     },
     System::{
         Services::{
@@ -108,25 +109,94 @@ impl Device {
     }
 }
 
+pub(crate) const SMBUS_LOCK_TIMEOUT_MS: u32 = 280;
+const SMBUS_MUTEX_NAME: *const u16 = windows_sys::w!("Global\\Access_SMBUS.HTP.Method");
+
+/// Reusable Windows named mutex handle so periodic SMBus frames do not
+/// recreate and close a kernel handle on every tick.
+pub(crate) struct MutexHandle(HANDLE);
+
+// SAFETY: A Windows mutex handle may move across threads while unlocked;
+// lock()/release() on the same thread is enforced by `MutexGuard: !Send`.
+unsafe impl Send for MutexHandle {}
+
+pub(crate) struct MutexGuard<'a> {
+    handle: &'a MutexHandle,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl MutexHandle {
+    pub(crate) fn smbus() -> io::Result<Self> {
+        Self::open(SMBUS_MUTEX_NAME)
+    }
+
+    pub(crate) fn open(name: *const u16) -> io::Result<Self> {
+        // SAFETY: callers pass a static UTF-16 NUL-terminated mutex name.
+        let h = unsafe { CreateMutexW(null(), 0, name) };
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(h))
+    }
+
+    pub(crate) fn lock(&self, timeout_ms: u32) -> io::Result<MutexGuard<'_>> {
+        // SAFETY: self.0 is a live owned handle; MutexGuard is !Send so
+        // ReleaseMutex always runs on the acquiring thread.
+        match unsafe { WaitForSingleObject(self.0, timeout_ms) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(MutexGuard {
+                handle: self,
+                _not_send: PhantomData,
+            }),
+            WAIT_TIMEOUT => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "灯控设备正被占用",
+            )),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+impl Drop for MutexGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: acquired on this thread and MutexGuard is !Send.
+        unsafe { ReleaseMutex(self.handle.0) };
+    }
+}
+
+impl Drop for MutexHandle {
+    fn drop(&mut self) {
+        // SAFETY: owned mutex handle opened in MutexHandle::open.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
 // Keep the Windows mutex on the same thread for the lifetime of the HID handle.
 pub(crate) struct Lease(HANDLE);
 impl Lease {
-    pub(crate) fn smbus() -> io::Result<Self> {
-        Self::take(windows_sys::w!("Global\\Access_SMBUS.HTP.Method"))
+    pub(crate) fn take(name: *const u16) -> io::Result<Self> {
+        Self::take_timeout(name, 200)
     }
 
-    pub(crate) fn take(name: *const u16) -> io::Result<Self> {
+    pub(crate) fn take_timeout(name: *const u16, timeout_ms: u32) -> io::Result<Self> {
         // SAFETY: callers pass a static UTF-16 NUL-terminated mutex name.
         unsafe {
             let h = CreateMutexW(null(), 0, name);
             if h.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            match WaitForSingleObject(h, 200) {
+            match WaitForSingleObject(h, timeout_ms) {
                 WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(h)),
-                _ => {
+                WAIT_TIMEOUT => {
                     CloseHandle(h);
-                    Err(io::Error::other("灯控设备正被占用"))
+                    Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "灯控设备正被占用",
+                    ))
+                }
+                _ => {
+                    let err = io::Error::last_os_error();
+                    CloseHandle(h);
+                    Err(err)
                 }
             }
         }
@@ -730,5 +800,44 @@ mod tests {
         assert_eq!(&a[62..], &[0x40, 0x18, 0]);
         assert_eq!(&b[..8], &[0xec, 0x40, 0x82, 20, 1, 0x11, 0x22, 0x33]);
         assert!(b[8..].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn mutex_handle_reuses_handle_and_maps_contention_to_would_block() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::mpsc;
+
+        let name: Vec<u16> = OsStr::new(&format!("Local\\MdcTestMutex-{}", std::process::id()))
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let handle = MutexHandle::open(name.as_ptr()).unwrap();
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let name_bg = name.clone();
+        let holder = std::thread::spawn(move || {
+            let other = MutexHandle::open(name_bg.as_ptr()).unwrap();
+            let _guard = other.lock(500).unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let err = handle.lock(30).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let lease_err = Lease::take_timeout(name.as_ptr(), 30).err().unwrap();
+        assert_eq!(lease_err.kind(), io::ErrorKind::WouldBlock);
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        // Reusable handle acquires cleanly twice in a row after contention clears.
+        {
+            let _g1 = handle.lock(100).unwrap();
+        }
+        {
+            let _g2 = handle.lock(100).unwrap();
+        }
     }
 }

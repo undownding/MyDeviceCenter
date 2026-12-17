@@ -4,8 +4,7 @@ use mdc_core::rgb::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -365,56 +364,40 @@ pub fn validate_logitech_config(config: &LogitechConfig) -> io::Result<()> {
 }
 
 pub fn service_config_path() -> Option<PathBuf> {
-    let base = std::env::var_os("ProgramData")
-        .or_else(|| std::env::var_os("PROGRAMDATA"))
-        .map(PathBuf::from)?;
-    Some(base.join("MyDeviceCenter").join("lighting.json"))
+    mdc_core::config::service_config_file("lighting.json")
 }
 
 pub fn service_cherry_config_path() -> Option<PathBuf> {
-    service_config_path().map(|p| p.with_file_name("cherry-keyboard.json"))
+    mdc_core::config::service_config_file("cherry-keyboard.json")
 }
 
 pub fn service_logitech_config_path() -> Option<PathBuf> {
-    service_config_path().map(|p| p.with_file_name("logitech-keyboard.json"))
+    mdc_core::config::service_config_file("logitech-keyboard.json")
 }
 
 pub fn load_config(path: &Path) -> Option<LightingConfig> {
-    let text = fs::read_to_string(path).ok()?;
+    let text = mdc_core::config::read_config_string(path).ok()?;
     let config: LightingConfig = serde_json::from_str(&text).ok()?;
     validate(config.targets, config.effect).ok()?;
     Some(config)
 }
 
 pub fn load_cherry_config(path: &Path) -> Option<CherryConfig> {
-    let text = fs::read_to_string(path).ok()?;
+    let text = mdc_core::config::read_config_string(path).ok()?;
     let config: CherryConfig = serde_json::from_str(&text).ok()?;
     validate_cherry_config(&config).ok()?;
     Some(config)
 }
 
 pub fn load_logitech_config(path: &Path) -> Option<LogitechConfig> {
-    let text = fs::read_to_string(path).ok()?;
+    let text = mdc_core::config::read_config_string(path).ok()?;
     let config: LogitechConfig = serde_json::from_str(&text).ok()?;
     validate_logitech_config(&config).ok()?;
     Some(config)
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let data = serde_json::to_vec_pretty(value)?;
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    // Replace the previous configuration only after a complete atomic write.
-    let mut file = fs::File::create_new(&tmp)?;
-    let written = file.write_all(&data).and_then(|_| file.sync_all());
-    drop(file);
-    let result = written.and_then(|_| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    mdc_core::config::write_json_atomic(path, value)
 }
 
 pub fn save_config(path: &Path, config: &LightingConfig) -> io::Result<()> {
@@ -471,6 +454,7 @@ pub struct Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn lighting_config_roundtrips_atomically_and_rejects_invalid_values() {
@@ -496,8 +480,9 @@ mod tests {
         save_config(&path, &cfg).unwrap();
         assert_eq!(load_config(&path), Some(cfg));
 
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        fs::write(&tmp, b"occupied").unwrap();
+        // Pre-existing legacy tmp file must not DoS atomic config saves.
+        let legacy_tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        fs::write(&legacy_tmp, b"occupied").unwrap();
         let next = LightingConfig {
             effect: Effect {
                 mode: 0,
@@ -506,13 +491,10 @@ mod tests {
             },
             ..cfg
         };
-        assert!(save_config(&path, &next).is_err());
-        assert_eq!(fs::read(&tmp).unwrap(), b"occupied");
-        assert_eq!(load_config(&path), Some(cfg));
-        fs::remove_file(tmp).unwrap();
-
         save_config(&path, &next).unwrap();
+        assert_eq!(fs::read(&legacy_tmp).unwrap(), b"occupied");
         assert_eq!(load_config(&path), Some(next));
+        fs::remove_file(legacy_tmp).unwrap();
 
         let invalid = LightingConfig {
             effect: Effect {

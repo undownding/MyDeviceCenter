@@ -1,5 +1,6 @@
 ﻿#define Vendor "..\vendor\LibreHardwareMonitor"
 #define Desktop "mdc-desktop.exe"
+#define Sensors "mdc-sensors.exe"
 #define PawnIODir "..\vendor\PawnIO"
 #define PawnIOSetup PawnIODir + "\PawnIO_setup.exe"
 #define PawnIOSha256 "1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032"
@@ -43,6 +44,7 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"
 [Files]
 Source: "prepare.ps1"; Flags: dontcopy
 Source: "{#ReleaseDir}\{#Desktop}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ReleaseDir}\{#Sensors}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Vendor}\libs\*.dll"; DestDir: "{app}\libs"; Flags: ignoreversion
 Source: "{#Vendor}\modules\*.bin"; DestDir: "{app}\modules"; Flags: ignoreversion
 Source: "{#Vendor}\licenses\*.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
@@ -204,6 +206,7 @@ begin
     22: Result := '首次安装请选择空目录。';
     23: Result := '同名服务位于其他目录，未进行更改。';
     24: Result := '服务正在切换状态，请稍后重试。';
+    25: Result := '配置目录存在异常链接或权限问题，未进行更改。请检查 %ProgramData%\MyDeviceCenter 后重试。';
   else
     Result := '无法确认安装目录权限或停止服务。请关闭程序，选择管理员保护的目录（建议使用默认路径）后重试。';
   end;

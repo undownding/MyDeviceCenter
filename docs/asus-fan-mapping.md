@@ -78,7 +78,7 @@
 
 - [采集与解析](../crates/core/src/board.rs)对完整板名做匹配，允许省略 ASUS 前缀。只给已适配主板对应 Super I/O 芯片（如 `Nuvoton NCT6701D` 的 `/lpc/nct6701d/0/fan/{i}`、`Nuvoton NCT6798D` 的 `/lpc/nct6798d/0/fan/{i}`）的转速记录改名。命令行保留七路原始索引，不同芯片、显卡和其他主板保留原名。
 - [桌面端](../crates/desktop/src/desktop/telemetry.rs)可处理旧服务发来的编号名称。连接前用 SMBIOS 型号预览。隐藏槽位不改变曲线、反馈或控制命令的索引。没有已知映射的主板继续显示名称或序号。
-- [采集脚本](../crates/core/src/sensors.ps1)和服务请求校验均按当前主板配置限制可控索引（TX GAMING B860M WIFI 允许 0、1、2、3、6；TUF GAMING B660M-PLUS WIFI D4 允许 0、1、3、4、5）。固件表只能缩小可控范围，仍需实际控制接口、有效包温和正转速。旧服务需更新才能在服务端执行新限制。
+- [采集程序](../helpers/mdc-sensors/Program.cs)和服务请求校验均按当前主板配置限制可控索引（TX GAMING B860M WIFI 允许 0、1、2、3、6；TUF GAMING B660M-PLUS WIFI D4 允许 0、1、3、4、5）。固件表只能缩小可控范围，仍需实际控制接口、有效包温和正转速。旧服务需更新才能在服务端执行新限制。
 - `cargo test --workspace --locked` 覆盖顺序打乱、跨设备误匹配、旧服务报告、隐藏槽位、零转速及无独立控制的通道。复核实机时可用 `cargo run -p mdc-cli -- board 0` 对照接线。此次未进行逐路调速实验。
 
 运行时不加载华硕 DLL，不读取校准文件或固件镜像。仓库和安装包均不包含这些调研样本。
