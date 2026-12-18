@@ -22,6 +22,7 @@ use std::{
 };
 
 const SLOTS: usize = 4;
+const MAX_BUSY_SKIPS: u8 = 8;
 
 fn board_zones(layout: &rgb::Layout, header: u8) -> io::Result<Vec<Zone>> {
     let mut zones = Vec::new();
@@ -355,7 +356,24 @@ fn tracked(
     mut send: impl FnMut(&[u32], f32) -> io::Result<()> + 'static,
 ) -> SendFrame {
     let states = states.clone();
-    Box::new(move |pixels, phase| record(&states, index, success, send(pixels, phase)))
+    let mut busy_streak = 0u8;
+    Box::new(move |pixels, phase| {
+        let result = send(pixels, phase);
+        match &result {
+            Ok(()) => {
+                busy_streak = 0;
+                record(&states, index, success, result)
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && busy_streak < MAX_BUSY_SKIPS => {
+                busy_streak += 1;
+                result
+            }
+            Err(_) => {
+                busy_streak = 0;
+                record(&states, index, success, result)
+            }
+        }
+    })
 }
 struct Output {
     name: String,
@@ -1051,13 +1069,20 @@ fn play_with_retries(
     }
 
     clear_detached_targets(&mut remaining, sync_flags);
-    let mut next_retry =
-        next_retry_delay(&mut delays, remaining, effect).map(|d| Instant::now() + d);
     let mut pixels = vec![0; usize::from(targets.leds.max(1))];
     let mut previous = None;
     let mut status_dirty = true;
     let mut board_retry = None;
     let mut board_delays = STARTUP_RETRY_DELAYS.iter();
+    let mut memory_retry = None;
+    let mut memory_delays = STARTUP_RETRY_DELAYS.iter();
+    if remaining.memory && retry_delays.is_empty() && sync_flags.is_some() {
+        remaining.memory = false;
+        memory_retry = memory_delays.next().map(|delay| Instant::now() + *delay);
+    }
+    let mut next_retry =
+        next_retry_delay(&mut delays, remaining, effect).map(|d| Instant::now() + d);
+    let mut busy_streaks = [0u8; SLOTS];
     let start = Instant::now();
     while active.load(Ordering::Acquire) {
         // A retained HID handle can survive sleep with stale direct-mode flags.
@@ -1079,6 +1104,20 @@ fn play_with_retries(
             } else {
                 None
             };
+            busy_streaks[0] = 0;
+            previous = None;
+            status_dirty = true;
+        }
+        if memory_retry.is_some_and(|at| Instant::now() >= at) {
+            let mut attempt = open(memory_only(targets), active);
+            slot_notes[2] = attempt.slot_notes[2].take();
+            outputs.extend(attempt.outputs);
+            memory_retry = if attempt.retry.memory {
+                memory_delays.next().map(|delay| Instant::now() + *delay)
+            } else {
+                None
+            };
+            busy_streaks[2] = 0;
             previous = None;
             status_dirty = true;
         }
@@ -1112,7 +1151,12 @@ fn play_with_retries(
             status_dirty = true;
         }
         if outputs.is_empty() {
-            let Some(deadline) = next_retry.into_iter().chain(board_retry).min() else {
+            let Some(deadline) = next_retry
+                .into_iter()
+                .chain(board_retry)
+                .chain(memory_retry)
+                .min()
+            else {
                 break;
             };
             if status_dirty {
@@ -1130,6 +1174,7 @@ fn play_with_retries(
         }
         fill_pixels(&mut pixels, effect, phase);
         let count = outputs.len();
+        let mut any_busy_skipped = false;
         outputs.retain_mut(|(slot, output)| {
             if !active.load(Ordering::Acquire) {
                 return true;
@@ -1138,6 +1183,12 @@ fn play_with_retries(
                 return false;
             }
             if let Err(e) = (output.send)(&pixels, phase) {
+                if e.kind() == io::ErrorKind::WouldBlock && busy_streaks[*slot] < MAX_BUSY_SKIPS {
+                    busy_streaks[*slot] += 1;
+                    any_busy_skipped = true;
+                    return true;
+                }
+                busy_streaks[*slot] = 0;
                 if e.kind() != io::ErrorKind::Interrupted {
                     if output.reconnect && output.still_in_sync() {
                         slot_notes[*slot] =
@@ -1148,10 +1199,17 @@ fn play_with_retries(
                         slot_notes[*slot] = Some(format!("{} 未完成。{e}", output.name));
                         if *slot == 0 && targets.strips && sync_flags.is_some() {
                             board_retry = board_delays.next().map(|delay| Instant::now() + *delay);
+                        } else if *slot == 2 && targets.memory && sync_flags.is_some() {
+                            memory_retry =
+                                memory_delays.next().map(|delay| Instant::now() + *delay);
                         }
                     }
                 }
                 return false;
+            }
+            busy_streaks[*slot] = 0;
+            if *slot == 2 {
+                memory_delays = STARTUP_RETRY_DELAYS.iter();
             }
             true
         });
@@ -1164,7 +1222,7 @@ fn play_with_retries(
         }
         if outputs.is_empty() {
             status_dirty = true;
-            if next_retry.is_none() && board_retry.is_none() {
+            if next_retry.is_none() && board_retry.is_none() && memory_retry.is_none() {
                 break;
             }
             continue;
@@ -1180,7 +1238,7 @@ fn play_with_retries(
             live(status.join(" · "));
             status_dirty = false;
         }
-        previous = Some(color);
+        previous = if any_busy_skipped { None } else { Some(color) };
         sleep_until_frame(next.saturating_sub(start.elapsed()), active, &outputs);
     }
     let mut notes = collect_notes(&slot_notes);
@@ -1549,6 +1607,15 @@ fn board_only(targets: Targets) -> Targets {
     }
 }
 
+fn memory_only(targets: Targets) -> Targets {
+    Targets {
+        keyboard: false,
+        logitech: false,
+        strips: false,
+        ..targets
+    }
+}
+
 struct BoardRestore {
     config: LightingConfig,
     peripherals: SyncPeripheralHandles,
@@ -1622,6 +1689,24 @@ impl Player {
         player.logitech_config_path = logitech_config_path;
         player.logitech_config = logitech_config;
         player.refresh_watch_plan();
+        player
+    }
+
+    /// Initialize without loading untrusted persisted configs when config directory
+    /// hardening/verification fails, surfacing the failure reason to clients.
+    pub fn load_untrusted(config_path: Option<PathBuf>, reason: &str) -> Self {
+        let cherry_config_path = config_path
+            .as_ref()
+            .map(|p| p.with_file_name("cherry-keyboard.json"));
+        let logitech_config_path = config_path
+            .as_ref()
+            .map(|p| p.with_file_name("logitech-keyboard.json"));
+        let mut player = Self::default();
+        player.config_path = config_path;
+        player.cherry_config_path = cherry_config_path;
+        player.logitech_config_path = logitech_config_path;
+        player.config_save_failed = true;
+        *player.note.lock().unwrap() = format!("配置目录校验失败，已暂停自动加载配置：{reason}");
         player
     }
 
@@ -3473,8 +3558,10 @@ mod tests {
         };
         lighting::save_config(&path, &initial).unwrap();
 
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, b"occupied").unwrap();
+        // Simulate a write/replace failure by marking the target read-only.
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
 
         let mut player = Player::load(Some(path.clone()));
         player.save_config(updated);
@@ -3483,7 +3570,10 @@ mod tests {
         assert_eq!(failed.config, Some(updated));
         assert_eq!(lighting::load_config(&path), Some(initial));
 
-        std::fs::remove_file(&tmp).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&path, perms).unwrap();
         player.save_config(updated);
         let recovered = player.command(Command::Status).unwrap();
         assert!(!recovered.config_save_failed);
@@ -4169,5 +4259,263 @@ mod tests {
         assert_eq!(done.logitech_note, "new done");
         assert_eq!(done.logitech_device, DeviceStatus::Ready);
         assert_eq!(player.logitech_busy.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn transient_would_block_skips_frame_without_stopping_memory_animation() {
+        let active = Arc::new(AtomicBool::new(true));
+        let active_stop = active.clone();
+        let states: DeviceStates = Arc::new(Mutex::new([DeviceStatus::Unknown; SLOTS]));
+        let frames = Arc::new(AtomicUsize::new(0));
+        let frames_bg = frames.clone();
+        let states_bg = states.clone();
+
+        let note = play(
+            vec![Output {
+                name: "2 条内存".into(),
+                reconnect: false,
+                in_sync: None,
+                send: tracked(&states_bg, 2, DeviceStatus::Playing, move |_, _| {
+                    let n = frames_bg.fetch_add(1, Ordering::AcqRel);
+                    if n == 1 || n == 2 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "灯控设备正被占用",
+                        ));
+                    }
+                    if n >= 4 {
+                        active_stop.store(false, Ordering::Release);
+                    }
+                    Ok(())
+                }),
+            }],
+            vec![],
+            Effect {
+                mode: 4,
+                speed: 100,
+                ..Default::default()
+            },
+            8,
+            &active,
+            |_| {},
+        );
+        assert!(frames.load(Ordering::Acquire) >= 5);
+        assert_eq!(states.lock().unwrap()[2], DeviceStatus::Playing);
+        assert!(!note.contains("未完成"));
+    }
+
+    #[test]
+    fn sustained_would_block_triggers_bounded_memory_reconnect() {
+        let active = Arc::new(AtomicBool::new(true));
+        let active_stop = active.clone();
+        let states: DeviceStates = Arc::new(Mutex::new([DeviceStatus::Unknown; SLOTS]));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_bg = opens.clone();
+        let states_bg = states.clone();
+        let peripherals = SyncPeripheralHandles::default();
+        let targets = Targets {
+            keyboard: false,
+            logitech: false,
+            memory: true,
+            strips: false,
+            header: 0,
+            leds: 8,
+        };
+
+        let _note = play_with_retries(
+            targets,
+            Effect {
+                mode: 4,
+                speed: 100,
+                ..Default::default()
+            },
+            &active,
+            Some(&peripherals),
+            &[],
+            move |req, _| {
+                assert!(req.memory && !req.strips);
+                let attempt = opens_bg.fetch_add(1, Ordering::AcqRel);
+                let active_inner = active_stop.clone();
+                let states_inner = states_bg.clone();
+                Attempt {
+                    outputs: vec![(
+                        2,
+                        Output {
+                            name: "2 条内存".into(),
+                            reconnect: false,
+                            in_sync: None,
+                            send: tracked(&states_inner, 2, DeviceStatus::Playing, move |_, _| {
+                                if attempt == 0 {
+                                    Err(io::Error::new(
+                                        io::ErrorKind::WouldBlock,
+                                        "灯控设备正被占用",
+                                    ))
+                                } else {
+                                    active_inner.store(false, Ordering::Release);
+                                    Ok(())
+                                }
+                            }),
+                        },
+                    )],
+                    slot_notes: Default::default(),
+                    retry: Targets {
+                        keyboard: false,
+                        logitech: false,
+                        memory: false,
+                        strips: false,
+                        ..req
+                    },
+                }
+            },
+            |_| {},
+        );
+        assert_eq!(opens.load(Ordering::Acquire), 2);
+        assert_eq!(states.lock().unwrap()[2], DeviceStatus::Playing);
+    }
+
+    #[test]
+    fn load_untrusted_skips_persisted_configs_and_reports_reason() {
+        let dir = std::env::temp_dir().join(format!("mdc-untrusted-{}", std::process::id()));
+        let path = dir.join("lighting.json");
+        let saved = LightingConfig {
+            targets: Targets {
+                keyboard: false,
+                logitech: false,
+                memory: true,
+                strips: true,
+                header: 0,
+                leds: 20,
+            },
+            effect: Effect::default(),
+        };
+        lighting::save_config(&path, &saved).unwrap();
+
+        let mut player = Player::load_untrusted(Some(path), "所有者不受信任");
+        let status = player.command(Command::Status).unwrap();
+        assert!(status.config.is_none());
+        assert!(status.cherry_config.is_none());
+        assert!(status.logitech_config.is_none());
+        assert!(status.config_save_failed);
+        assert!(status.note.contains("配置目录校验失败"));
+        assert!(status.note.contains("所有者不受信任"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_memory_animation_retries_initial_open_failure_with_bounded_backoff() {
+        let active = Arc::new(AtomicBool::new(true));
+        let active_stop = active.clone();
+        let states: DeviceStates = Arc::new(Mutex::new([DeviceStatus::Unknown; SLOTS]));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_bg = opens.clone();
+        let states_bg = states.clone();
+        let peripherals = SyncPeripheralHandles::default();
+        let targets = Targets {
+            keyboard: false,
+            logitech: false,
+            memory: true,
+            strips: false,
+            header: 0,
+            leds: 8,
+        };
+
+        let _note = play_with_retries(
+            targets,
+            Effect {
+                mode: 4,
+                speed: 100,
+                ..Default::default()
+            },
+            &active,
+            Some(&peripherals),
+            &[],
+            move |req, _| {
+                assert!(req.memory && !req.strips);
+                let attempt = opens_bg.fetch_add(1, Ordering::AcqRel);
+                if attempt == 0 {
+                    states_bg.lock().unwrap()[2] = DeviceStatus::Failed;
+                    let mut slot_notes: [Option<String>; SLOTS] = Default::default();
+                    slot_notes[2] = Some("内存未确认。SMBus 互斥锁。灯控设备正被占用".into());
+                    return Attempt {
+                        outputs: Vec::new(),
+                        slot_notes,
+                        retry: Targets {
+                            keyboard: false,
+                            logitech: false,
+                            memory: true,
+                            strips: false,
+                            ..req
+                        },
+                    };
+                }
+                let active_inner = active_stop.clone();
+                let states_inner = states_bg.clone();
+                Attempt {
+                    outputs: vec![(
+                        2,
+                        Output {
+                            name: "2 条内存".into(),
+                            reconnect: false,
+                            in_sync: None,
+                            send: tracked(&states_inner, 2, DeviceStatus::Playing, move |_, _| {
+                                active_inner.store(false, Ordering::Release);
+                                Ok(())
+                            }),
+                        },
+                    )],
+                    slot_notes: Default::default(),
+                    retry: Targets {
+                        keyboard: false,
+                        logitech: false,
+                        memory: false,
+                        strips: false,
+                        ..req
+                    },
+                }
+            },
+            |_| {},
+        );
+        assert_eq!(opens.load(Ordering::Acquire), 2);
+        assert_eq!(states.lock().unwrap()[2], DeviceStatus::Playing);
+    }
+
+    #[test]
+    fn would_block_on_constant_color_stream_retries_on_next_tick_instead_of_caching() {
+        let active = Arc::new(AtomicBool::new(true));
+        let active_stop = active.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = calls.clone();
+
+        // Breathing at brightness=0 yields constant color 0x000000 on every tick (`streams_color() == true`).
+        let _note = play(
+            vec![Output {
+                name: "2 条内存".into(),
+                reconnect: false,
+                in_sync: None,
+                send: Box::new(move |_, _| {
+                    let n = calls_bg.fetch_add(1, Ordering::AcqRel);
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "灯控设备正被占用",
+                        ));
+                    }
+                    active_stop.store(false, Ordering::Release);
+                    Ok(())
+                }),
+            }],
+            vec![],
+            Effect {
+                mode: 1,
+                brightness: 0,
+                speed: 100,
+                ..Default::default()
+            },
+            8,
+            &active,
+            |_| {},
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 2);
     }
 }

@@ -3,8 +3,7 @@ use super::{FanCommand, FanHeaders, Sensors, fan_headers};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs, io,
-    io::Write,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -119,6 +118,35 @@ impl FanConfig {
 
     pub fn is_channel_active(&self, index: usize) -> bool {
         self.all_active || self.controlled.contains(&index)
+    }
+
+    /// Returns true if any active, non-fixed channel requires GPU temperature (source index 1).
+    pub fn needs_gpu_temp(&self, motherboard: Option<&str>) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        let mut cfg = self.clone();
+        if let Some(board) = motherboard {
+            if !cfg.matches_board(board) {
+                return false;
+            }
+            cfg.sync_headers(fan_headers(board));
+        }
+        if cfg.all_active {
+            let count = motherboard
+                .and_then(fan_headers)
+                .map(|h| h.len())
+                .unwrap_or_else(|| cfg.channels.len().max(1));
+            (0..count).any(|i| {
+                let c = cfg.channel_at(i);
+                !c.fixed && c.sources[1]
+            })
+        } else {
+            cfg.controlled.iter().any(|&i| {
+                let c = cfg.channel_at(i);
+                !c.fixed && c.sources[1]
+            })
+        }
     }
 
     pub fn sanitize(&mut self) {
@@ -283,14 +311,11 @@ pub fn controlled_duty(c: ChannelConfig, curve_temp: f32, cpu_temp: f32, prev: O
 }
 
 pub fn service_config_path() -> Option<PathBuf> {
-    let base = std::env::var_os("ProgramData")
-        .or_else(|| std::env::var_os("PROGRAMDATA"))
-        .map(PathBuf::from)?;
-    Some(base.join("MyDeviceCenter").join("fans.json"))
+    crate::config::service_config_file("fans.json")
 }
 
 pub fn load_config(path: &Path) -> Option<FanConfig> {
-    let text = fs::read_to_string(path).ok()?;
+    let text = crate::config::read_config_string(path).ok()?;
     let mut config: FanConfig = serde_json::from_str(&text).ok()?;
     config.sanitize();
     Some(config)
@@ -299,21 +324,7 @@ pub fn load_config(path: &Path) -> Option<FanConfig> {
 pub fn save_config(path: &Path, config: &FanConfig) -> io::Result<()> {
     let mut clean = config.clone();
     clean.sanitize();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let data = serde_json::to_vec_pretty(&clean)?;
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    // The service must not truncate a pre-existing file or follow a temporary
-    // link. Replace the previous configuration only after a complete write.
-    let mut file = fs::File::create_new(&tmp)?;
-    let written = file.write_all(&data).and_then(|_| file.sync_all());
-    drop(file);
-    let result = written.and_then(|_| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    crate::config::write_json_atomic(path, &clean)
 }
 
 #[cfg(test)]
@@ -353,16 +364,15 @@ mod tests {
         cfg.sanitize();
         assert_eq!(loaded, cfg);
         assert_eq!(loaded.channels[0].duty, 100);
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        fs::write(&tmp, b"occupied").unwrap();
+        // A pre-created predictable tmp file must not DoS atomic config saves.
+        let legacy_tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::write(&legacy_tmp, b"occupied").unwrap();
         cfg.all_active = false;
-        assert!(save_config(&path, &cfg).is_err());
-        assert_eq!(fs::read(&tmp).unwrap(), b"occupied");
-        assert_eq!(load_config(&path).unwrap(), loaded);
-        fs::remove_file(tmp).unwrap();
         save_config(&path, &cfg).unwrap();
+        assert_eq!(std::fs::read(&legacy_tmp).unwrap(), b"occupied");
         assert_eq!(load_config(&path).unwrap(), cfg);
-        let _ = fs::remove_dir_all(&dir);
+        std::fs::remove_file(legacy_tmp).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -407,5 +417,30 @@ mod tests {
             cfg.evaluate(&sensors, None),
             FanCommand::Duties(vec![[0, 51], [1, 21], [3, 21], [6, 100]])
         );
+    }
+
+    #[test]
+    fn needs_gpu_temp_respects_active_channels_fixed_mode_and_aio_pump() {
+        let mut cfg = FanConfig::default();
+        assert!(!cfg.needs_gpu_temp(Some("ASUS TX GAMING B860M WIFI")));
+
+        cfg.controlled.insert(0);
+        assert!(!cfg.needs_gpu_temp(Some("ASUS TX GAMING B860M WIFI")));
+
+        cfg.channels[0].sources = [true, true, false];
+        assert!(cfg.needs_gpu_temp(Some("ASUS TX GAMING B860M WIFI")));
+        // Fixed duty in custom mode ignores temperature sources.
+        cfg.mode = 4;
+        cfg.channels[0].fixed = true;
+        assert!(!cfg.needs_gpu_temp(Some("ASUS TX GAMING B860M WIFI")));
+        // Preset mode overrides fixed = false so GPU source is active again.
+        cfg.mode = 1;
+        assert!(cfg.needs_gpu_temp(Some("ASUS TX GAMING B860M WIFI")));
+        // AIO Pump slot always forces CPU-only sources.
+        cfg.controlled.clear();
+        cfg.controlled.insert(6);
+        cfg.sync_headers(fan_headers("ASUS TX GAMING B860M WIFI"));
+        cfg.channels[6].sources = [true, true, false];
+        assert!(!cfg.needs_gpu_temp(Some("ASUS TX GAMING B860M WIFI")));
     }
 }

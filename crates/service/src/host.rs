@@ -1,5 +1,8 @@
 use crate::{BOARD, BoardFrame, BoardReply, LIGHTS, NAME, pipe::Pipe};
-use mdc_core::board::{self, FanCommand, FanConfig, Report};
+use mdc_core::{
+    NvmlTempReader,
+    board::{self, Channel, CollectMode, FanCommand, FanConfig, Report, Sensors, WatchTick},
+};
 use std::{
     ffi::OsString,
     io,
@@ -87,12 +90,21 @@ struct BoardHub {
 
 impl BoardHub {
     fn load(path: Option<&std::path::Path>) -> Self {
-        let loaded = path.and_then(board::load_config);
+        Self::load_with_dir_status(path, Ok(()))
+    }
+
+    fn load_with_dir_status(path: Option<&std::path::Path>, dir_status: io::Result<()>) -> Self {
+        let dir_ok = dir_status.is_ok();
+        let loaded = if dir_ok {
+            path.and_then(board::load_config)
+        } else {
+            None
+        };
         Self {
             state: Mutex::new(HubState {
                 config_seq: u64::from(loaded.is_some()),
                 config: loaded.unwrap_or_default(),
-                config_save_failed: false,
+                config_save_failed: !dir_ok,
                 seq: 0,
                 latest: None,
                 client_connected: false,
@@ -146,7 +158,52 @@ impl Drop for ClientGuard<'_> {
     }
 }
 
+fn compute_collect_mode(
+    ui_connected: bool,
+    config: &FanConfig,
+    motherboard: Option<&str>,
+    nvml_healthy: bool,
+) -> CollectMode {
+    if ui_connected {
+        return CollectMode::full();
+    }
+    let fan_needs_gpu = config.needs_gpu_temp(motherboard);
+    CollectMode {
+        ui_connected: false,
+        gpu_needed: fan_needs_gpu && !nvml_healthy,
+        memory_needed: false,
+    }
+}
+
+/// Lazily compensate missing LHM GPU temperature with native NVML whenever fan control needs
+/// GPU temperature (both headless NVIDIA fast path and UI-reconnect transition ticks).
+/// Guarantees zero NVML calls when CPU-only or when LHM already reported GPU temperature, and
+/// at most one NVML call per tick when needed.
+fn apply_nvml_fallback(
+    sensors: &mut Sensors,
+    fan_needs_gpu: bool,
+    read_nvml: impl FnOnce() -> Option<(String, f32)>,
+) -> (Option<f32>, bool) {
+    if !fan_needs_gpu || sensors.gpu_temp_c().is_some() {
+        return (None, true);
+    }
+    match read_nvml() {
+        Some((gpu_name, temp_c)) => {
+            sensors.channels.push(Channel {
+                chip: gpu_name,
+                id: "/gpu-nvidia/0/temperature/0".into(),
+                name: "GPU Core".into(),
+                unit: "C".into(),
+                value: temp_c,
+            });
+            (Some(temp_c), true)
+        }
+        None => (None, false),
+    }
+}
+
 fn collector_loop(hub: &BoardHub) {
+    let nvml = NvmlTempReader::init();
     while RUNNING.load(Ordering::Acquire) {
         {
             let mut st = hub.state.lock().unwrap();
@@ -170,7 +227,36 @@ fn collector_loop(hub: &BoardHub) {
                 continue;
             }
         };
-        let result = board::watch(&libs, |report| {
+        let nvml_healthy = AtomicBool::new(nvml.is_some());
+        let current_mode = || {
+            let st = hub.state.lock().unwrap();
+            let board = st
+                .latest
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .and_then(|r| r.sensors.as_ref().ok())
+                .map(|s| s.motherboard.as_str());
+            compute_collect_mode(
+                st.client_connected,
+                &st.config,
+                board,
+                nvml_healthy.load(Ordering::Acquire),
+            )
+        };
+        let result = board::watch(&libs, current_mode, |report| {
+            let config = hub.state.lock().unwrap().config.clone();
+            let mut gpu_fallback_c = None;
+            if let Ok(sensors) = &mut report.sensors {
+                let fan_needs_gpu = config.needs_gpu_temp(Some(&sensors.motherboard));
+                if let Some(reader) = &nvml {
+                    let (fallback, ok) =
+                        apply_nvml_fallback(sensors, fan_needs_gpu, || reader.max_temp_c());
+                    gpu_fallback_c = fallback;
+                    if !ok {
+                        nvml_healthy.store(false, Ordering::Release);
+                    }
+                }
+            }
             hub.publish(Ok(report.clone()));
             if !RUNNING.load(Ordering::Acquire) {
                 return None;
@@ -179,15 +265,22 @@ fn collector_loop(hub: &BoardHub) {
             if !st.client_connected && !st.config.is_active() {
                 return None;
             }
+            let board = report.sensors.as_ref().ok().map(|s| s.motherboard.as_str());
             let cmd = match &report.sensors {
                 Ok(sensors) => st
                     .config
-                    .evaluate(sensors, None)
+                    .evaluate(sensors, gpu_fallback_c)
                     .validate(sensors)
                     .unwrap_or(FanCommand::Automatic),
                 Err(_) => FanCommand::Automatic,
             };
-            Some(cmd)
+            let mode = compute_collect_mode(
+                st.client_connected,
+                &st.config,
+                board,
+                nvml_healthy.load(Ordering::Acquire),
+            );
+            Some(WatchTick { command: cmd, mode })
         });
         if let Err(e) = result {
             hub.publish(Err(e.to_string()));
@@ -208,8 +301,26 @@ fn sleep_while_running(total: Duration) {
 fn serve(ready: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let mut board = Pipe::create(BOARD)?;
     let mut lights = Pipe::create(LIGHTS)?;
-    let hub = BoardHub::load(board::service_config_path().as_deref());
-    let mut output = crate::output::Player::load(crate::lighting::service_config_path());
+    // Ensure the machine config directory and whitelisted files have a protected ACL
+    // before auto-loading persisted configs. On failure, keep the service alive so the
+    // UI can connect and inspect the warning, but skip auto-loading untrusted configs.
+    let (hub, mut output) = match mdc_core::config::ensure_service_config_dir() {
+        Ok(_) => (
+            BoardHub::load(board::service_config_path().as_deref()),
+            crate::output::Player::load(crate::lighting::service_config_path()),
+        ),
+        Err(err) => {
+            eprintln!("MyDeviceCenter config directory check failed: {err}");
+            let reason = err.to_string();
+            (
+                BoardHub::load_with_dir_status(board::service_config_path().as_deref(), Err(err)),
+                crate::output::Player::load_untrusted(
+                    crate::lighting::service_config_path(),
+                    &reason,
+                ),
+            )
+        }
+    };
     ready()?;
     thread::scope(|scope| {
         // The fan controller runs in the service whenever a client is connected
@@ -316,5 +427,137 @@ mod tests {
         assert!(!restarted.state.lock().unwrap().config_save_failed);
         assert!(!BoardHub::load(Some(&path)).should_collect());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_config_dir_check_skips_auto_loading_and_flags_warning() {
+        let path =
+            std::env::temp_dir().join(format!("mdc-hub-untrusted-{}.json", std::process::id()));
+        board::save_config(
+            &path,
+            &FanConfig {
+                all_active: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hub = BoardHub::load_with_dir_status(
+            Some(&path),
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "配置目录所有者不受信任",
+            )),
+        );
+        assert!(!hub.should_collect());
+        assert!(hub.state.lock().unwrap().config_save_failed);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn collect_mode_gates_gpu_and_memory_polling_by_ui_config_and_nvml() {
+        let mut cfg = FanConfig::default();
+        // Headless without GPU source: both GPU and Memory disabled.
+        assert_eq!(
+            compute_collect_mode(false, &cfg, Some("ASUS TX GAMING B860M WIFI"), true),
+            CollectMode {
+                ui_connected: false,
+                gpu_needed: false,
+                memory_needed: false,
+            }
+        );
+        // Headless with GPU source + healthy NVML: LHM GPU stays disabled immediately (no probe).
+        cfg.controlled.insert(0);
+        cfg.channels[0].sources = [true, true, false];
+        assert_eq!(
+            compute_collect_mode(false, &cfg, Some("ASUS TX GAMING B860M WIFI"), true),
+            CollectMode {
+                ui_connected: false,
+                gpu_needed: false,
+                memory_needed: false,
+            }
+        );
+        // Headless with GPU source + no NVML (AMD/Intel dGPU or iGPU-only): LHM GPU enabled.
+        assert_eq!(
+            compute_collect_mode(false, &cfg, Some("ASUS TX GAMING B860M WIFI"), false),
+            CollectMode {
+                ui_connected: false,
+                gpu_needed: true,
+                memory_needed: false,
+            }
+        );
+        // UI connected: full collection enabled.
+        assert_eq!(
+            compute_collect_mode(true, &cfg, Some("ASUS TX GAMING B860M WIFI"), true),
+            CollectMode::full()
+        );
+    }
+
+    #[test]
+    fn nvml_fallback_is_lazy_handles_ui_reconnect_and_reports_runtime_failure() {
+        let make_headless = || -> Sensors {
+            serde_json::from_value(serde_json::json!({
+                "motherboard": "ASUS TX GAMING B860M WIFI",
+                "elevated": true,
+                "cpu_package_c": 40.0,
+                "controls": [0],
+                "channels": [
+                    {"chip":"Nuvoton NCT6701D","id":"/lpc/nct6701d/0/fan/0","name":"Chassis Fan 1","unit":"RPM","value":800.0}
+                ]
+            }))
+            .unwrap()
+        };
+
+        // 1. Headless CPU-only fan control: 0 NVML calls.
+        let mut calls = 0usize;
+        let mut s = make_headless();
+        let (fb, ok) = apply_nvml_fallback(&mut s, false, || {
+            calls += 1;
+            Some(("RTX 4090".into(), 70.0))
+        });
+        assert_eq!(calls, 0);
+        assert_eq!((fb, ok), (None, true));
+
+        // 2. Headless NVML GPU fan control & UI-reconnect transition tick: exactly 1 NVML call.
+        let mut s = make_headless();
+        let (fb, ok) = apply_nvml_fallback(&mut s, true, || {
+            calls += 1;
+            Some(("RTX 4090".into(), 70.0))
+        });
+        assert_eq!(calls, 1);
+        assert_eq!((fb, ok), (Some(70.0), true));
+        assert_eq!(s.gpu_temp_c(), Some(70.0));
+        let mut cfg = FanConfig {
+            mode: 0,
+            ..Default::default()
+        };
+        cfg.controlled.insert(0);
+        cfg.channels[0].sources = [false, true, false];
+        cfg.channels[0].rise = 0;
+        cfg.channels[0].fall = 0;
+        assert_eq!(cfg.evaluate(&s, fb), FanCommand::Duties(vec![[0, 51]]));
+
+        // 3. UI connected with LHM GPU already present: 0 additional NVML calls.
+        let mut with_lhm_gpu: Sensors = serde_json::from_value(serde_json::json!({
+            "motherboard": "ASUS TX GAMING B860M WIFI",
+            "elevated": true,
+            "cpu_package_c": 40.0,
+            "controls": [0],
+            "channels": [
+                {"chip":"Nuvoton NCT6701D","id":"/lpc/nct6701d/0/fan/0","name":"Chassis Fan 1","unit":"RPM","value":800.0},
+                {"chip":"NVIDIA RTX","id":"/gpu-nvidia/0/temperature/0","name":"GPU Core","unit":"C","value":62.0}
+            ]
+        }))
+        .unwrap();
+        let (fb, ok) = apply_nvml_fallback(&mut with_lhm_gpu, true, || {
+            calls += 1;
+            Some(("RTX 4090".into(), 62.0))
+        });
+        assert_eq!(calls, 1);
+        assert_eq!((fb, ok), (None, true));
+
+        // 4. Runtime NVML read failure reports ok == false so collector falls back to LHM GPU.
+        let mut s = make_headless();
+        let (fb, ok) = apply_nvml_fallback(&mut s, true, || None);
+        assert_eq!((fb, ok), (None, false));
     }
 }

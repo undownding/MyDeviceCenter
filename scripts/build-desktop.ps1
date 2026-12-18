@@ -19,6 +19,7 @@ try {
     $meta = cargo metadata --locked --offline --format-version 1 --no-deps | ConvertFrom-Json
     if ($LASTEXITCODE) { throw 'Cannot resolve the desktop dependencies.' }
     $out = Join-Path $meta.target_directory $profile
+    & "$PSScriptRoot/build-sensors.ps1" -OutPath (Join-Path $out 'mdc-sensors.exe') | Out-Null
     Get-Item -LiteralPath (Join-Path $out 'mdc-desktop.exe')
 } finally {
     $env:GPUI_FXC_PATH = $originalFxc

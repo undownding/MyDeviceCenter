@@ -20,12 +20,14 @@ try {
     if ($LASTEXITCODE) { throw 'Cannot resolve Cargo metadata.' }
     $version = ($meta.packages | Where-Object { $_.name -eq 'mdc-desktop' }).version
     $release = Join-Path $meta.target_directory 'release'
-    $exe = [IO.BinaryReader]::new([IO.File]::OpenRead((Join-Path $release 'mdc-desktop.exe')))
-    try {
-        $exe.BaseStream.Position = 0x3c
-        $exe.BaseStream.Position = $exe.ReadInt32() + 4
-        if ($exe.ReadUInt16() -ne 0x8664) { throw 'Expected an x64 executable.' }
-    } finally { $exe.Dispose() }
+    foreach ($binName in @('mdc-desktop.exe', 'mdc-sensors.exe')) {
+        $exe = [IO.BinaryReader]::new([IO.File]::OpenRead((Join-Path $release $binName)))
+        try {
+            $exe.BaseStream.Position = 0x3c
+            $exe.BaseStream.Position = $exe.ReadInt32() + 4
+            if ($exe.ReadUInt16() -ne 0x8664) { throw "Expected an x64 executable: $binName" }
+        } finally { $exe.Dispose() }
+    }
     & $Iscc "/DAppVersion=$version" "/DReleaseDir=$release" 'installer/MyDeviceCenter.iss'
     if ($LASTEXITCODE) { throw "ISCC failed with exit code $LASTEXITCODE." }
     Get-Item -LiteralPath "$release/MyDeviceCenter-$version-x64-Setup.exe"

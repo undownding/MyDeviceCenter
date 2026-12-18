@@ -3,6 +3,8 @@
 #[cfg(windows)]
 pub mod board;
 #[cfg(windows)]
+pub mod config;
+#[cfg(windows)]
 pub mod dfu;
 #[cfg(windows)]
 pub mod dram;
@@ -82,6 +84,40 @@ fn read_gpu(nvml: &Nvml) -> Result<Gpu, String> {
         fan_0_percent: gpu.fan_speed(0).ok(),
         fan_0_rpm: gpu.fan_speed_rpm(0).ok(),
     })
+}
+
+/// Lightweight native NVIDIA GPU temperature reader via NVML.
+/// Used by the background fan controller to avoid LHM GPU/D3D counter polling when UI is closed.
+pub struct NvmlTempReader {
+    nvml: Nvml,
+    device_count: u32,
+}
+
+impl NvmlTempReader {
+    pub fn init() -> Option<Self> {
+        let nvml = Nvml::init().ok()?;
+        let device_count = nvml.device_count().ok().filter(|&n| n > 0)?;
+        Some(Self { nvml, device_count })
+    }
+
+    /// Read the hottest valid NVIDIA GPU core temperature and its adapter name.
+    pub fn max_temp_c(&self) -> Option<(String, f32)> {
+        let mut best: Option<(String, f32)> = None;
+        for idx in 0..self.device_count {
+            let Ok(dev) = self.nvml.device_by_index(idx) else {
+                continue;
+            };
+            let Ok(temp) = dev.temperature(TemperatureSensor::Gpu) else {
+                continue;
+            };
+            let t = temp as f32;
+            if t > 0. && t < 120. && best.as_ref().is_none_or(|(_, max)| t > *max) {
+                let name = dev.name().unwrap_or_else(|_| "NVIDIA GPU".into());
+                best = Some((name, t));
+            }
+        }
+        best
+    }
 }
 
 /// Reuse the same monitor so CPU load and disk I/O use consecutive readings.

@@ -5,7 +5,7 @@ mod ene;
 mod profiles;
 mod smbus;
 
-use crate::rgb::{self, Lease};
+use crate::rgb::{self, MutexHandle, SMBUS_LOCK_TIMEOUT_MS};
 use profiles::{PROFILES, Profile};
 use smbus::Smbus;
 use std::{io, path::PathBuf};
@@ -121,33 +121,42 @@ fn with_bus<T>(
     resolve: impl FnOnce(&str) -> io::Result<PathBuf>,
     log: &mut dyn io::Write,
     action: impl FnOnce(&'static Profile, u32, Box<dyn Smbus>, &mut dyn io::Write) -> io::Result<T>,
-) -> io::Result<T> {
+) -> io::Result<(T, MutexHandle)> {
     let profile = installed_profile()?;
     let controller = profile.controller;
     let path = resolve(controller.module)?;
     rgb::available()?;
-    let _lease = Lease::smbus().map_err(|e| io::Error::other(format!("SMBus 互斥锁。{e}")))?;
-    let (pci, bus) = (controller.open)(&path, controller)
-        .map_err(|e| io::Error::other(format!("无法载入 {} 模块。{e}", controller.name)))?;
-    rgb::available()?;
-    // No protocol initialization is allowed before the PCI allowlist check.
-    verify_controller(profile, pci)?;
-    action(profile, pci, bus, log)
+    let mutex = MutexHandle::smbus()?;
+    // Hold the single SMBus lock continuously across controller open, verification, and action.
+    let output = {
+        let _guard = mutex
+            .lock(SMBUS_LOCK_TIMEOUT_MS)
+            .map_err(|e| io::Error::new(e.kind(), format!("SMBus 互斥锁。{e}")))?;
+        let (pci, bus) = (controller.open)(&path, controller)
+            .map_err(|e| io::Error::other(format!("无法载入 {} 模块。{e}", controller.name)))?;
+        rgb::available()?;
+        // No protocol initialization is allowed before the PCI allowlist check.
+        verify_controller(profile, pci)?;
+        action(profile, pci, bus, log)?
+    };
+    Ok((output, mutex))
 }
 
 fn connect(
     resolve: impl FnOnce(&str) -> io::Result<PathBuf>,
     log: &mut dyn io::Write,
 ) -> io::Result<Memory> {
-    with_bus(resolve, log, |profile, pci, bus, log| {
+    let ((profile, bus, devices), mutex) = with_bus(resolve, log, |profile, pci, bus, log| {
         profile.protocol.prepare(&*bus, profile.info, log)?;
         let devices = discover(profile, pci, &*bus, log)?;
-        Ok(Memory {
-            profile,
-            bus,
-            devices,
-            initialized: false,
-        })
+        Ok((profile, bus, devices))
+    })?;
+    Ok(Memory {
+        profile,
+        bus,
+        devices,
+        initialized: false,
+        smbus_mutex: Some(mutex),
     })
 }
 
@@ -156,6 +165,7 @@ pub struct Memory {
     bus: Box<dyn Smbus>,
     devices: Vec<u8>,
     initialized: bool,
+    smbus_mutex: Option<MutexHandle>,
 }
 
 impl Memory {
@@ -180,7 +190,11 @@ impl Memory {
         if colors.len() != self.info().leds as usize {
             return Err(io::Error::other("内存灯珠数量与配置不符"));
         }
-        let _lease = Lease::smbus()?;
+        let mutex = match self.smbus_mutex.as_ref() {
+            Some(m) => m,
+            None => self.smbus_mutex.insert(MutexHandle::smbus()?),
+        };
+        let _guard = mutex.lock(SMBUS_LOCK_TIMEOUT_MS)?;
         rgb::available()?;
         self.profile
             .protocol
@@ -205,6 +219,7 @@ pub fn probe(
         )?;
         profile.protocol.detect(&*bus, profile.info, log)
     })
+    .map(|((), _)| ())
 }
 
 /// Service inventory uses the same strictly read-only path as diagnostics.
@@ -263,6 +278,7 @@ mod tests {
             bus: Box::new(NoAccess),
             devices: vec![0x71, 0x72],
             initialized: false,
+            smbus_mutex: None,
         };
         assert!(memory.show_frame(&[]).is_err());
         assert!(!memory.initialized);
